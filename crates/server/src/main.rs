@@ -100,10 +100,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         hub: Default::default(),
         ui_login: cfg.ui_login,
         node_bundle: cfg.node_bundle.clone(),
+        web_dir: cfg.web_dir.clone(),
     };
     if !cfg.ui_login {
         tracing::warn!(
-            "dashboard login is OFF (HIVER_UI_AUTH=none): /ui is open to anyone who can reach this port. Requests that came through Cloudflare are still refused."
+            "dashboard login is OFF (HIVER_UI_AUTH=none): anyone on this machine is admin. Only local requests are accepted."
         );
     }
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;

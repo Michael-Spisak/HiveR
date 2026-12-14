@@ -215,7 +215,7 @@ async fn callback(
     .await
     .map_err(db)?;
     Ok(redirect(
-        "/ui",
+        "/",
         &[
             set_cookie(SESSION_COOKIE, &token, SESSION_SECS),
             set_cookie(FLOW_COOKIE, "", 0),
@@ -238,9 +238,6 @@ async fn logout(
     let mut res = StatusCode::NO_CONTENT.into_response();
     res.headers_mut()
         .insert(header::SET_COOKIE, set_cookie(SESSION_COOKIE, "", 0));
-    // htmx follows this; the landing page is public.
-    res.headers_mut()
-        .insert("hx-redirect", HeaderValue::from_static("/"));
     Ok(res)
 }
 

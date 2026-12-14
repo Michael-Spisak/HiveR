@@ -132,7 +132,7 @@ async fn admin_signs_in_uses_the_api_and_signs_out(pool: PgPool) {
     let x = setup(pool).await;
     let done = sign_in(&x, &["admin"], |_| {}).await;
     assert_eq!(done.status, StatusCode::SEE_OTHER);
-    assert_eq!(done.headers["location"], "/ui");
+    assert_eq!(done.headers["location"], "/");
     let session = done.cookie("__Host-hiver_session").unwrap();
     let c = [("cookie", session.as_str())];
     assert_eq!(

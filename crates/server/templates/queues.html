@@ -1,4 +1,0 @@
-{% if rows.is_empty() %}<p class="muted">Queues are empty.</p>{% else %}
-<table><thead><tr><th>Job type</th><th>Pending</th><th>Running</th><th>Retrying</th></tr></thead><tbody>
-{% for r in rows %}<tr><td>{{ r.job_type }}</td><td>{{ r.pending }}</td><td>{{ r.running }}</td><td>{{ r.retrying }}</td></tr>{% endfor %}
-</tbody></table>{% endif %}

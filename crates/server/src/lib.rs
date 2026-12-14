@@ -10,7 +10,6 @@ pub mod config;
 pub mod crypto;
 pub mod error;
 pub mod extract;
-pub mod landing;
 pub mod maintenance;
 pub mod osrun;
 pub mod queue;
@@ -18,7 +17,8 @@ pub mod registry;
 pub mod routes;
 pub mod schedule;
 pub mod ssrf;
-pub mod ui;
+pub mod stats;
+pub mod web;
 pub mod webhook;
 pub mod webhook_http;
 

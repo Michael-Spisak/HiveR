@@ -11,16 +11,21 @@ handler-build:
     docker build -q -t hiver-handler-echo:dev handlers/echo
     docker build -q -t hiver-ocr:dev handlers/ocr
 
-check: db-up handler-build
+# Lint, test and build the dashboard.
+web-check:
+    cd web && npm ci --no-audit --no-fund && npm run lint && npm run test:ci && npm run build && npm audit --omit=dev
+
+check: db-up handler-build web-check
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --locked
     cargo audit
     cargo deny check
 
-# Run the server locally with the dashboard login off. Open http://127.0.0.1:8099/ (landing) and /ui.
+# Run the server locally with the dashboard login off. Open http://127.0.0.1:8099/
 # The API routes need real SSO tokens and will refuse every call, which is fine for a look.
 dev: db-up
-    HIVER_PUBLIC_URL=http://127.0.0.1:8099 HIVER_MASTER_KEY=$(printf '11%.0s' $(seq 32)) \
+    cd web && npm ci --no-audit --no-fund && npm run build
+    HIVER_WEB_DIR=web/dist/web/browser HIVER_PUBLIC_URL=http://127.0.0.1:8099 HIVER_MASTER_KEY=$(printf '11%.0s' $(seq 32)) \
     HIVER_BLOB_DIR=/tmp/hiver-dev-blobs HIVER_UI_AUTH=none HIVER_BIND=127.0.0.1:8099 \
     cargo run -p hiver-server

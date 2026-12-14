@@ -1,0 +1,94 @@
+<a class="skip" href="#main">{{ i18n.t('nav.skip') }}</a>
+
+<header class="top">
+  <a class="brand" routerLink="/" [attr.aria-label]="i18n.t('nav.home')">
+    <app-icon name="hexagon" />
+    <span>HiveR</span>
+  </a>
+
+  @if (session.me()) {
+    <nav class="nav" appTabs [attr.aria-label]="i18n.t('nav.main')">
+      @for (l of links; track l.path) {
+        <a
+          [routerLink]="l.path"
+          routerLinkActive="on"
+          [routerLinkActiveOptions]="{ exact: l.path === '/' }"
+          [attr.aria-label]="i18n.t(l.label)"
+          ><app-icon [name]="l.icon" /><span class="label-wide">{{ i18n.t(l.label) }}</span></a
+        >
+      }
+    </nav>
+  }
+
+  <div class="tools">
+    <button
+      class="btn ghost icon"
+      type="button"
+      (click)="theme.cycle()"
+      [attr.aria-label]="i18n.t('theme.switch')"
+    >
+      <app-icon [name]="modeIcon()" />
+    </button>
+    <button
+      class="btn ghost lang"
+      type="button"
+      (click)="i18n.set(i18n.lang() === 'en' ? 'de' : 'en')"
+      [attr.aria-label]="i18n.t('lang.switch')"
+    >
+      {{ i18n.lang() === 'en' ? 'DE' : 'EN' }}
+    </button>
+    @if (session.me()) {
+      <button
+        class="btn ghost icon"
+        type="button"
+        (click)="signOut()"
+        [attr.aria-label]="i18n.t('nav.signOut')"
+        [title]="i18n.t('nav.signOut')"
+      >
+        <app-icon name="log-out" />
+      </button>
+    }
+  </div>
+</header>
+
+<div id="main">
+  <router-outlet />
+</div>
+
+<div class="toasts" aria-live="polite">
+  @for (t of toasts.items(); track t.id) {
+    <div
+      class="toast"
+      [class.err]="t.kind === 'error'"
+      role="status"
+      (mouseenter)="toasts.pause(t.id)"
+      (mouseleave)="toasts.resume(t.id)"
+    >
+      <app-icon [name]="t.kind === 'error' ? 'triangle-alert' : 'circle-check'" />
+      <span>{{ t.text }}</span>
+    </div>
+  }
+</div>
+
+<dialog #confirmBox class="dialog" (cancel)="answer(false)" aria-labelledby="cf-title">
+  @if (dialogs.confirmReq(); as c) {
+    <div class="stack">
+      <h2 id="cf-title">{{ c.title }}</h2>
+      <p>{{ c.body }}</p>
+      <div class="row end">
+        <button class="btn ghost" type="button" (click)="answer(false)">
+          {{ i18n.t('action.cancel') }}
+        </button>
+        <button
+          class="btn"
+          [class.danger-fill]="c.danger"
+          [class.primary]="!c.danger"
+          type="button"
+          (click)="answer(true)"
+        >
+          {{ c.action }}
+        </button>
+      </div>
+    </div>
+  }
+</dialog>

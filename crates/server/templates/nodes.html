@@ -1,7 +1,0 @@
-{% if nodes.is_empty() %}<p class="muted">No nodes yet.</p>{% else %}
-<table><thead><tr><th>Node</th><th>Status</th><th>OS</th><th>Agent</th><th>Jobs</th><th>CPU</th><th>RAM</th><th>Disk</th><th>Seen</th></tr></thead><tbody>
-{% for n in nodes %}<tr>
-<td>{{ n.name }}</td><td><span class="pill {{ n.status() }}">{{ n.status() }}</span></td>
-<td>{{ n.os.as_deref().unwrap_or("-") }}</td><td>{{ n.agent_version.as_deref().unwrap_or("-") }}</td>
-<td>{{ n.active_jobs }}</td><td>{{ n.cpu() }}</td><td>{{ n.ram() }}</td><td>{{ n.disk() }}</td><td>{{ n.seen() }}</td>
-</tr>{% endfor %}</tbody></table>{% endif %}

@@ -26,7 +26,7 @@ Copy the source folder into the container (the repository is private), then as r
 bash deploy/server/install.sh
 ```
 
-It asks for the public address and the SSO client secret, builds HiveR (several minutes) and starts it on `127.0.0.1:8080`.
+It asks for the public address and the SSO client secret, builds HiveR (several minutes) and starts it on `127.0.0.1:8080`. The dashboard build downloads Node from nodejs.org (pinned version, checksum verified) and packages from npm.
 
 **Back up `/etc/hiver/master-key`.** It encrypts stored files and webhook secrets.
 
@@ -40,7 +40,7 @@ Install `cloudflared` in the same container with the command Cloudflare shows wh
 hiver-node-add laptop-1
 ```
 
-prints the token once. Then follow `node-setup.md` on the machine.
+prints the token once; so does **Add node** on the dashboard's Nodes page. Then follow `node-setup.md` on the machine.
 
 ## Updating
 
@@ -58,6 +58,7 @@ The database is dumped daily to `/var/backups/hiver` (kept 14 days). Stored file
 | `HIVER_SSO_ISSUER` | default `https://auth.michael-spisak.com` |
 | `HIVER_SSO_CLIENT_ID` | default `hiver` |
 | `HIVER_BLOB_MAX_BYTES` | default 256 MiB |
+| `HIVER_WEB_DIR` | the built dashboard; default `/usr/local/share/hiver/web` |
 | `HIVER_UI_AUTH` | default `sso`; `none` only for a local look (`just dev`) |
 
 `hiverctl` is optional. It needs its own SSO app: tick **Service client**, allowed audience `hiver`, allowed scope `hiver:admin`, then set `HIVERCTL_CLIENT_ID` and `HIVERCTL_CLIENT_SECRET`. That secret is full admin access.

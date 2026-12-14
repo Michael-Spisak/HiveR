@@ -1,6 +1,4 @@
-//! Dashboard: auth, CSRF, escaping, live data.
-
-use std::time::Duration;
+//! Dashboard: who may read and change what, live data, and serving the web app.
 
 use axum::{
     Router,
@@ -27,7 +25,8 @@ struct X {
 }
 
 async fn setup(pool: PgPool) -> X {
-    let state = t::state(pool.clone()).await;
+    let mut state = t::state(pool.clone()).await;
+    state.web_dir = Some(web_dir());
     let (cookie, csrf) = t::session(&pool, ADMIN).await;
     let _: Uuid = sqlx::query_scalar("INSERT INTO apps (name, sso_client_id, allowed_job_types) VALUES ('app-a','app-a.access','{echo}') RETURNING id").fetch_one(&pool).await.unwrap();
     let nk = keys::generate();
@@ -45,6 +44,16 @@ async fn setup(pool: PgPool) -> X {
         cookie,
         csrf,
     }
+}
+
+/// A stand-in for the Angular build.
+fn web_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("hiver-web-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let page = r#"<!doctype html><app-root ngCspNonce="__CSP_NONCE__"></app-root>"#;
+    std::fs::write(dir.join("index.html"), page).unwrap();
+    std::fs::write(dir.join("main-ABC.js"), "boot()").unwrap();
+    dir
 }
 
 struct R {
@@ -147,352 +156,177 @@ impl PipeJson for String {
     }
 }
 
-const PANELS: [&str; 9] = [
-    "health",
-    "totals",
-    "nodes",
-    "running",
-    "queues",
-    "dlq",
-    "jobs",
-    "schedules",
-    "osruns",
+const READS: [&str; 7] = [
+    "/v1/admin/me",
+    "/v1/admin/overview",
+    "/v1/admin/recent-jobs",
+    "/v1/admin/dead",
+    "/v1/admin/node-status",
+    "/v1/admin/job-types",
+    "/v1/admin/audit",
 ];
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn only_admins_reach_the_dashboard(pool: PgPool) {
+async fn only_admins_read_the_dashboard(pool: PgPool) {
     let x = setup(pool).await;
-    let bearer_app = format!("Bearer {}", x.app_token);
-    let bearer_node = format!("Bearer {}", x.node_key);
-    let roles: Vec<(&str, Vec<(&str, &str)>)> = vec![
-        ("anon", vec![]),
-        ("app", vec![("authorization", &bearer_app)]),
-        ("node", vec![("authorization", &bearer_node)]),
-        (
-            "unknown session",
-            vec![("cookie", "__Host-hiver_session=nope")],
-        ),
-    ];
-    let mut paths: Vec<(Method, String)> = vec![
-        (Method::GET, "/ui".into()),
-        (Method::GET, "/ui/".into()),
-        (Method::GET, "/ui/events".into()),
-    ];
-    paths.extend(
-        PANELS
-            .iter()
-            .map(|p| (Method::GET, format!("/ui/panel/{p}"))),
-    );
-    let id = Uuid::new_v4();
-    paths.push((Method::POST, format!("/ui/dlq/{id}/replay")));
-    paths.push((Method::POST, format!("/ui/dlq/{id}/discard")));
-    for (m, p) in &paths {
-        for (role, h) in &roles {
-            let r = go(&x, m.clone(), p, h, None).await;
-            // The page sends a browser to the sign-in instead of showing an error.
-            if p == "/ui" || p == "/ui/" {
-                assert_eq!(r.status, StatusCode::SEE_OTHER, "{m} {p} as {role}");
-                assert_eq!(r.headers["location"], "/auth/login");
-            } else {
-                // App and node tokens are not sessions: POSTs fail on auth before CSRF.
-                assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{m} {p} as {role}");
-            }
-        }
-        if p == "/ui/events" {
-            continue; // endless stream: covered by event_stream_sends_ticks
-        }
-        assert_ne!(
-            go(&x, m.clone(), p, &admin_post(&x), None).await.status,
-            StatusCode::UNAUTHORIZED,
-            "{m} {p} as admin"
+    let app = format!("Bearer {}", x.app_token);
+    let node = format!("Bearer {}", x.node_key);
+    for uri in READS {
+        assert_eq!(
+            go(&x, Method::GET, uri, &admin(&x), None).await.status,
+            StatusCode::OK,
+            "{uri}"
         );
+        assert_eq!(
+            go(&x, Method::GET, uri, &[], None).await.status,
+            StatusCode::UNAUTHORIZED,
+            "{uri}"
+        );
+        for who in [&app, &node] {
+            let r = go(&x, Method::GET, uri, &[("authorization", who)], None).await;
+            assert!(r.status.is_client_error(), "{uri}");
+        }
     }
+    let me = go(&x, Method::GET, "/v1/admin/me", &admin(&x), None).await;
+    let me = me.body.pipe_json();
+    assert_eq!(me, json!({ "email": ADMIN, "csrf": x.csrf }));
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn page_has_strict_csp_and_local_scripts_only(pool: PgPool) {
+async fn overview_shows_live_data_and_changes_need_csrf(pool: PgPool) {
     let x = setup(pool).await;
-    let r = go(&x, Method::GET, "/ui/", &admin(&x), None).await;
-    assert_eq!(r.status, StatusCode::OK);
-    let csp = r.headers["content-security-policy"].to_str().unwrap();
-    assert!(
-        csp.contains("script-src 'self'")
-            && !csp.contains("unsafe-inline")
-            && !csp.contains("unsafe-eval"),
-        "{csp}"
-    );
-    assert!(
-        r.headers["content-type"]
-            .to_str()
-            .unwrap()
-            .starts_with("text/html")
-    );
-    assert!(r.body.contains(&x.csrf) && r.body.contains(ADMIN));
-    assert!(
-        !r.body.contains("http://") && !r.body.contains("https://"),
-        "no external resources"
-    );
-    assert!(!r.body.contains("<script>"), "no inline script");
-    // Assets are served without login, with the same CSP and no sniffing.
-    for (p, ct) in [
-        ("htmx.js", "text/javascript"),
-        ("live.js", "text/javascript"),
-        ("app.css", "text/css"),
-    ] {
-        let a = go(&x, Method::GET, &format!("/ui/static/{p}"), &[], None).await;
-        assert_eq!(a.status, StatusCode::OK, "{p}");
-        assert_eq!(a.headers["content-type"], ct);
-        assert_eq!(a.headers["x-content-type-options"], "nosniff");
-        assert!(!a.body.is_empty());
-    }
-    // The API's own CSP is unchanged.
-    let api = go(&x, Method::GET, "/healthz", &[], None).await;
-    assert_eq!(
-        api.headers["content-security-policy"],
-        "default-src 'none'; frame-ancestors 'none'"
-    );
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn panels_show_live_data_and_escape_it(pool: PgPool) {
-    let x = setup(pool).await;
-    let evil = "<script>alert(1)</script> & \"quoted\"";
-    let job = seed_dead_job(&x, evil).await;
-    let get = |p: String| {
-        let h = admin(&x);
-        let x = &x;
-        async move { go(x, Method::GET, &format!("/ui/panel/{p}"), &h, None).await }
+    let job = seed_dead_job(&x, "<script>alert(1)</script>").await;
+    let read = async |uri: &str| {
+        let r = go(&x, Method::GET, uri, &admin(&x), None).await;
+        assert!(
+            r.headers["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("application/json"),
+            "{uri}: data is never sent as markup"
+        );
+        r.body.pipe_json()
     };
-    for p in PANELS {
-        assert_eq!(get(p.into()).await.status, StatusCode::OK, "{p}");
-    }
-    let nodes = get("nodes".into()).await.body;
-    assert!(
-        nodes.contains("node-1")
-            && nodes.contains("online")
-            && nodes.contains("37%")
-            && nodes.contains("8.0 / 16.0 GB free")
-            && nodes.contains("100 GB free"),
-        "{nodes}"
-    );
-    let dlq = get("dlq".into()).await.body;
-    assert!(dlq.contains(&job.to_string()) && dlq.contains("app-a") && dlq.contains("Replay"));
-    assert!(
-        !dlq.contains("<script>") && dlq.contains("&lt;script&gt;")
-            || dlq.contains("&#60;script&#62;"),
-        "error text must be escaped: {dlq}"
-    );
-    let jobs = get("jobs".into()).await.body;
-    assert!(jobs.contains("DEAD") && !jobs.contains("<script>"));
-    assert!(
-        get("jobs?state=DEAD".into())
-            .await
-            .body
-            .contains(&job.to_string())
-    );
-    assert!(
-        !get("jobs?state=DONE".into())
-            .await
-            .body
-            .contains(&job.to_string())
-    );
+    assert_eq!(read("/v1/admin/overview").await["totals"]["dead"], 1);
+    let nodes = read("/v1/admin/node-status").await;
+    assert_eq!(nodes[0]["name"], "node-1");
+    assert_eq!(nodes[0]["ram_total_mb"], 16384);
+    assert_eq!(nodes[0]["online"], true);
+    assert_eq!(nodes[0]["schedule"]["mode"], "auto");
+    let dead = read("/v1/admin/dead").await;
+    assert_eq!(dead[0]["app"], "app-a");
     assert_eq!(
-        get("jobs?state=BOGUS".into()).await.status,
-        StatusCode::UNPROCESSABLE_ENTITY
+        read("/v1/admin/recent-jobs?state=DEAD").await[0]["state"],
+        "DEAD"
     );
-    assert_eq!(get("nope".into()).await.status, StatusCode::NOT_FOUND);
-    let totals = get("totals".into()).await.body;
-    assert!(totals.contains("<b>1</b>dead"), "{totals}");
-    assert!(get("running".into()).await.body.contains("Nothing running"));
-    assert!(get("health".into()).await.body.contains("reaper lag"));
-
-    // Schedules and OS runs. The log line is untrusted node text: it must be escaped.
-    let node: Uuid = sqlx::query_scalar("SELECT id FROM nodes")
-        .fetch_one(&x.pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE nodes SET mode = 'paused', tz = 'Europe/Prague'")
-        .execute(&x.pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO os_update_runs (node_id, state, packages, approved_packages, started_by, log_tail) VALUES ($1,'FAILED','[{\"name\":\"curl\"}]','[]','t', 'first\n<img src=x onerror=alert(1)>')").bind(node).execute(&x.pool).await.unwrap();
-    let sched = get("schedules".into()).await.body;
-    assert!(
-        sched.contains("node-1") && sched.contains("paused") && sched.contains("Europe/Prague"),
-        "{sched}"
-    );
-    let os = get("osruns".into()).await.body;
-    assert!(
-        os.contains("FAILED") && os.contains("node-1") && !os.contains("<img"),
-        "{os}"
-    );
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn state_changes_need_csrf_token_and_matching_origin(pool: PgPool) {
-    let x = setup(pool).await;
-    let job = seed_dead_job(&x, "boom").await;
-    let url = format!("/ui/dlq/{job}/replay");
-    let state = || async {
-        sqlx::query_scalar::<_, String>("SELECT state FROM jobs WHERE id = $1")
-            .bind(job)
-            .fetch_one(&x.pool)
-            .await
-            .unwrap()
-    };
-    let (_, other) = t::session(&x.pool, "other@example.com").await;
-    let j = x.cookie.as_str();
-    let bad: Vec<(&str, Vec<(&str, &str)>)> = vec![
-        (
-            "no token, no origin",
-            vec![("cookie", j), ("host", "hiver.test")],
-        ),
-        (
-            "no token",
-            vec![
-                ("cookie", j),
-                ("host", "hiver.test"),
-                ("origin", "https://hiver.test"),
-            ],
-        ),
-        (
-            "wrong token",
-            vec![
-                ("cookie", j),
-                ("host", "hiver.test"),
-                ("origin", "https://hiver.test"),
-                ("x-csrf-token", "deadbeef"),
-            ],
-        ),
-        (
-            "other admin's token",
-            vec![
-                ("cookie", j),
-                ("host", "hiver.test"),
-                ("origin", "https://hiver.test"),
-                ("x-csrf-token", &other),
-            ],
-        ),
-        (
-            "no origin",
-            vec![
-                ("cookie", j),
-                ("host", "hiver.test"),
-                ("x-csrf-token", &x.csrf),
-            ],
-        ),
-        (
-            "foreign origin",
-            vec![
-                ("cookie", j),
-                ("host", "hiver.test"),
-                ("origin", "https://evil.example"),
-                ("x-csrf-token", &x.csrf),
-            ],
-        ),
-        (
-            "null origin",
-            vec![
-                ("cookie", j),
-                ("host", "hiver.test"),
-                ("origin", "null"),
-                ("x-csrf-token", &x.csrf),
-            ],
-        ),
-        (
-            "lookalike origin",
-            vec![
-                ("cookie", j),
-                ("host", "hiver.test"),
-                ("origin", "https://hiver.test.evil.example"),
-                ("x-csrf-token", &x.csrf),
-            ],
-        ),
-    ];
-    for (name, h) in bad {
-        let r = go(&x, Method::POST, &url, &h, None).await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN, "{name}");
-        assert_eq!(state().await, "DEAD", "{name}: nothing changed");
-    }
-    // Discard is protected the same way.
-    let d = go(
+    let bad = go(
         &x,
-        Method::POST,
-        &format!("/ui/dlq/{job}/discard"),
-        &[("cookie", j), ("host", "hiver.test")],
+        Method::GET,
+        "/v1/admin/recent-jobs?state=x",
+        &admin(&x),
         None,
     )
     .await;
-    assert_eq!(d.status, StatusCode::FORBIDDEN);
-    // Good request works, is audited under the admin's name, and returns the refreshed panel.
-    let ok = go(&x, Method::POST, &url, &admin_post(&x), None).await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
-    assert_eq!(state().await, "PENDING");
-    assert!(ok.body.contains("No dead jobs"));
-    let who: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE actor_id = $1 AND action ILIKE '%replay%'",
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let replay = format!("/v1/admin/dlq/{job}/replay");
+    let mut forged = admin(&x);
+    forged.push(("origin", "https://evil.test"));
+    forged.push(("x-csrf-token", &x.csrf));
+    for headers in [admin(&x), forged] {
+        let r = go(&x, Method::POST, &replay, &headers, None).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    let ok = go(&x, Method::POST, &replay, &admin_post(&x), None).await;
+    assert_eq!(ok.status, StatusCode::ACCEPTED, "{}", ok.body);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_empty_webhook_address_removes_it(pool: PgPool) {
+    let x = setup(pool).await;
+    let apps = go(&x, Method::GET, "/v1/admin/apps", &admin(&x), None).await;
+    let uri = format!(
+        "/v1/admin/apps/{}",
+        apps.body.pipe_json()[0]["id"].as_str().unwrap()
+    );
+    sqlx::query("UPDATE apps SET webhook_url = 'https://example.com/hook'")
+        .execute(&x.pool)
+        .await
+        .unwrap();
+    let h = admin_post(&x);
+    let kept = go(&x, Method::PATCH, &uri, &h, Some(json!({"max_queued": 5}))).await;
+    assert_eq!(
+        kept.body.pipe_json()["webhook_url"],
+        "https://example.com/hook"
+    );
+    let gone = go(
+        &x,
+        Method::PATCH,
+        &uri,
+        &h,
+        Some(json!({"webhook_url": ""})),
     )
-    .bind(ADMIN)
-    .fetch_one(&x.pool)
-    .await
-    .unwrap();
-    assert_eq!(who, 1);
+    .await;
+    assert_eq!(
+        gone.body.pipe_json()["webhook_url"],
+        Value::Null,
+        "{}",
+        gone.body
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn event_stream_sends_ticks(pool: PgPool) {
+async fn web_app_is_served_with_a_strict_csp(pool: PgPool) {
     let x = setup(pool).await;
-    let resp = x
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/ui/events")
-                .header("cookie", &x.cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers()["content-type"], "text/event-stream");
-    let mut body = resp.into_body();
-    let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
-        .await
-        .expect("a tick within 5 s")
-        .unwrap()
-        .unwrap();
-    assert!(String::from_utf8_lossy(frame.data_ref().unwrap()).contains("data: tick"));
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn landing_page_is_public_and_locked_down(pool: PgPool) {
-    let x = setup(pool).await;
-    let r = go(&x, Method::GET, "/", &[], None).await;
-    assert_eq!(r.status, StatusCode::OK);
-    assert!(r.body.contains("HiveR") && r.body.contains("/ui"));
+    let mut nonces = Vec::new();
+    for path in ["/", "/nodes", "/jobs/dead", "/index.html"] {
+        let r = go(&x, Method::GET, path, &[], None).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+        let csp = r.headers["content-security-policy"].to_str().unwrap();
+        assert!(
+            csp.contains("script-src 'self';") && !csp.contains("unsafe"),
+            "{csp}"
+        );
+        let nonce = csp
+            .split("'nonce-")
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap();
+        assert!(
+            r.body.contains(&format!("ngCspNonce=\"{nonce}\"")),
+            "{}",
+            r.body
+        );
+        assert_eq!(r.headers["cache-control"], "no-store");
+        nonces.push(nonce.to_owned());
+    }
+    assert_ne!(nonces[0], nonces[1], "a new nonce every time");
+    let js = go(&x, Method::GET, "/main-ABC.js", &[], None).await;
+    assert_eq!(js.body, "boot()");
     assert!(
-        !r.body.contains("<script") && !r.body.contains("style="),
-        "CSP forbids both"
+        js.headers["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("immutable")
     );
-    let csp = r.headers["content-security-policy"].to_str().unwrap();
-    assert!(csp.contains("script-src 'self'") && csp.contains("frame-ancestors 'none'"));
-    let css = go(&x, Method::GET, "/site/landing.css", &[], None).await;
-    assert_eq!(
-        (css.status, css.headers["content-type"].to_str().unwrap()),
-        (StatusCode::OK, "text/css")
-    );
-    // It exposes no data and opens nothing else.
-    assert_eq!(
-        go(&x, Method::GET, "/ui/panel/nodes", &[], None)
-            .await
-            .status,
-        StatusCode::UNAUTHORIZED
-    );
+    for missing in [
+        "/nope.js",
+        "/v1/nope",
+        "/auth/nope",
+        "/..%2f..%2fetc%2fpasswd.txt",
+        "/%2e%2e/Cargo.toml",
+    ] {
+        let r = go(&x, Method::GET, missing, &[], None).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{missing}");
+    }
+    let post = go(&x, Method::POST, "/nodes", &[], None).await;
+    assert_eq!(post.status, StatusCode::NOT_FOUND);
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn dashboard_login_can_be_switched_off_but_cloudflare_traffic_is_still_refused(pool: PgPool) {
+async fn login_can_be_switched_off_only_for_local_requests(pool: PgPool) {
     let mut state = t::state(pool.clone()).await;
     state.ui_login = false;
     let csrf = state.crypto.csrf_token("local");
@@ -504,62 +338,35 @@ async fn dashboard_login_can_be_switched_off_but_cloudflare_traffic_is_still_ref
         cookie: String::new(),
         csrf: csrf.clone(),
     };
-    // No login needed.
-    for p in ["/ui", "/ui/", "/ui/panel/nodes", "/ui/panel/osruns"] {
-        assert_eq!(
-            go(&x, Method::GET, p, &[], None).await.status,
-            StatusCode::OK,
-            "{p}"
-        );
+    let local = ("host", "127.0.0.1:8099");
+    let me = go(&x, Method::GET, "/v1/admin/me", &[local], None).await;
+    assert_eq!(me.body.pipe_json()["email"], "local");
+    // A tunnel, or a name pointed at this machine, is not local.
+    for headers in [
+        vec![local, ("cf-ray", "x")],
+        vec![local, ("cf-connecting-ip", "203.0.113.1")],
+        vec![("host", "hiver.test")],
+        vec![("host", "evil.test:8099")],
+        vec![],
+    ] {
+        let r = go(&x, Method::GET, "/v1/admin/me", &headers, None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{headers:?}");
     }
-    // A request that came through Cloudflare is not served: a tunnel must not expose this.
-    for h in ["cf-ray", "cf-connecting-ip"] {
-        assert_eq!(
-            go(&x, Method::GET, "/ui/panel/nodes", &[(h, "x")], None)
-                .await
-                .status,
-            StatusCode::UNAUTHORIZED,
-            "{h}"
-        );
-    }
-    // Changes still need Origin and the CSRF token (the identity is "local").
-    let id = Uuid::new_v4();
-    let uri = format!("/ui/dlq/{id}/discard");
-    let no_token = go(
-        &x,
-        Method::POST,
-        &uri,
-        &[("host", "hiver.test"), ("origin", "http://hiver.test")],
-        None,
-    )
-    .await;
+    let uri = format!("/v1/admin/dlq/{}", Uuid::new_v4());
+    let origin = ("origin", "http://127.0.0.1:8099");
+    let no_token = go(&x, Method::DELETE, &uri, &[local, origin], None).await;
     assert_eq!(no_token.status, StatusCode::FORBIDDEN);
-    let ok = go(
-        &x,
-        Method::POST,
-        &uri,
-        &[
-            ("host", "hiver.test"),
-            ("origin", "http://hiver.test"),
-            ("x-csrf-token", &csrf),
-        ],
-        None,
-    )
-    .await;
+    let headers = [local, origin, ("x-csrf-token", csrf.as_str())];
+    let ok = go(&x, Method::DELETE, &uri, &headers, None).await;
     assert_ne!(
         ok.status,
         StatusCode::FORBIDDEN,
-        "csrf passes; the job just does not exist"
+        "the job just does not exist"
     );
-    // The API and admin routes keep their own login.
+    let jobs = go(&x, Method::GET, "/v1/jobs", &[local], None).await;
     assert_eq!(
-        go(&x, Method::GET, "/v1/admin/os-runs", &[], None)
-            .await
-            .status,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        go(&x, Method::GET, "/v1/jobs", &[], None).await.status,
-        StatusCode::UNAUTHORIZED
+        jobs.status,
+        StatusCode::UNAUTHORIZED,
+        "apps still need a token"
     );
 }
