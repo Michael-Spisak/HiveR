@@ -961,7 +961,7 @@ async fn lifecycle_with_blobs_over_http(pool: PgPool) {
             &Method::POST,
             &format!("/v1/agent/jobs/{job_id}/blobs"),
             Some(n),
-            &[("x-lease-token", &lease)],
+            &[("x-lease-token", &lease), ("x-blob-name", "out.txt")],
             Body::from("output!"),
             false,
         ),
@@ -1004,6 +1004,7 @@ async fn lifecycle_with_blobs_over_http(pool: PgPool) {
     assert_eq!(view["result"], json!({"ok": true}));
     assert_eq!(view["output_blobs"][0]["id"], out_id.as_str());
     assert_eq!(view["output_blobs"][0]["size"], 7);
+    assert_eq!(view["output_blobs"][0]["name"], "out.txt");
     assert_eq!(
         call(
             &x.router,
@@ -1042,6 +1043,36 @@ async fn lifecycle_with_blobs_over_http(pool: PgPool) {
     )
     .await;
     assert_eq!(late.status, StatusCode::CONFLICT);
+
+    // Only the owning app can purge. Job, input and output are gone at once, files included.
+    let files: Vec<String> = sqlx::query_scalar("SELECT rel_path FROM blobs")
+        .fetch_all(&x.pool)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    let path = format!("/v1/jobs/{job_id}");
+    let theirs = call(&x.router, Method::DELETE, &path, Some(&x.app_b), &[], None).await;
+    assert_eq!(theirs.status, StatusCode::NOT_FOUND);
+    let mine = call(&x.router, Method::DELETE, &path, Some(&x.app_a), &[], None).await;
+    assert_eq!(mine.status, StatusCode::NO_CONTENT);
+    for gone in [
+        path.clone(),
+        format!("/v1/blobs/{out_id}"),
+        format!("/v1/blobs/{input}"),
+    ] {
+        let r = call(&x.router, Method::GET, &gone, Some(&x.app_a), &[], None).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{gone}");
+    }
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs")
+        .fetch_one(&x.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+
+    let open = create_job(&x, &x.app_a, "open", json!({})).await;
+    let open = format!("/v1/jobs/{}", open.json()["id"].as_str().unwrap());
+    let r = call(&x.router, Method::DELETE, &open, Some(&x.app_a), &[], None).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "not finished yet");
 }
 
 #[sqlx::test(migrations = "../../migrations")]

@@ -22,6 +22,9 @@ fn empty_object() -> serde_json::Value {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlobView {
     pub id: Uuid,
+    /// File name of a job output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub size: i64,
     pub sha256: String,
 }

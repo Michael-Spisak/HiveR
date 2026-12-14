@@ -58,7 +58,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // Upkeep: retention purge and stuck OS runs.
-    let blobs = Arc::new(BlobStore::new(cfg.blob_dir.clone(), cfg.blob_max_bytes).await?);
+    let blobs =
+        Arc::new(BlobStore::new(cfg.blob_dir.clone(), cfg.blob_max_bytes, &cfg.master_key).await?);
     let (mpool, mblobs) = (pool.clone(), blobs.clone());
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(300));

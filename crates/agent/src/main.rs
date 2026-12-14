@@ -16,6 +16,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut cfg = Config::from_env()?;
     tokio::fs::create_dir_all(&cfg.work_dir).await?;
+    hiver_agent::runner::remove_leftovers(&cfg.work_dir).await;
     let client = Client::new(&cfg.server_url, &cfg.node_token)?;
 
     // Register. The server sets heartbeat and lease, and tells us which job types it accepts.

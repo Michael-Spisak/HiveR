@@ -9,6 +9,7 @@ db-up:
 # Build the echo test handler image.
 handler-build:
     docker build -q -t hiver-handler-echo:dev handlers/echo
+    docker build -q -t hiver-ocr:dev handlers/ocr
 
 check: db-up handler-build
     cargo fmt --all -- --check

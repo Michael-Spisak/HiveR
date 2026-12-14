@@ -1,11 +1,11 @@
 # HiveR: system and API guide
 
-For developers who connect an existing app to HiveR. Written from the code on 2026-12-14 (SSO auth).
+For developers who connect an existing app to HiveR. Written from the code on 2026-12-14 (SSO auth, OCR, embeddings).
 
 ## Status: read this first
 
 - HiveR is **not deployed**. There is no server URL yet. This guide uses `https://hiver.example.com`.
-- There is **one job type: `echo`**, a test handler. Real work needs a new job type (see "Add a job type").
+- Job types: **`ocr`** (see "OCR") and `echo`, a test handler. Other work needs a new job type (see "Add a job type").
 - AI chat and embeddings work only after an admin registers a model and places it on a node.
 - There is no server install script or tunnel config yet. Only the Linux agent has one (`node-setup.md`).
 
@@ -102,7 +102,7 @@ Header `Idempotency-Key`: required, 1 to 128 visible ASCII characters.
   "attempt": 1, "max_attempts": 3,
   "created_at": "2026-12-14T10:00:00Z", "finished_at": "2026-12-14T10:00:02Z",
   "result": {"hello": "world"},
-  "output_blobs": [{"id": "…", "size": 123, "sha256": "…"}],
+  "output_blobs": [{"id": "…", "name": "text.json", "size": 123, "sha256": "…"}],
   "error": null
 }
 ```
@@ -126,6 +126,7 @@ The message can contain the end of the handler log, so treat it as untrusted tex
 | `GET /v1/jobs/{id}` | The job object |
 | `GET /v1/jobs?state=&job_type=&limit=&cursor=` | `{"jobs":[…],"next_cursor":…}`. `limit` 1 to 100, default 50. |
 | `POST /v1/jobs/{id}/cancel` | `202 {"state":…}`. A running job stays `RUNNING` until the node stops it. |
+| `DELETE /v1/jobs/{id}` | `204`. Removes a finished job (`DONE`, `DEAD`, `CANCELED`) with its input and output files at once. `409 not_finished` otherwise: cancel first. |
 | `GET /v1/job-types` | The types this app may use, with `params_schema` (JSON Schema) and `timeout_secs` |
 
 Done and canceled jobs are deleted after 30 days, dead jobs after 90. Copy what you need.
@@ -134,14 +135,39 @@ Done and canceled jobs are deleted after 30 days, dead jobs after 90. Copy what 
 
 1. `POST /v1/blobs` with the raw file as the body and a `Content-Length`. Returns `201 {"id","size","sha256"}`.
 2. Put the id in the job parameter the type defines (for `echo`: `blob_id`).
-3. Download outputs with `GET /v1/blobs/{id}`.
+3. Download outputs with `GET /v1/blobs/{id}`; `name` in `output_blobs` says which is which.
+
+Files are encrypted on the server's disk.
 
 | Rule | Value |
 |---|---|
 | Maximum size | 256 MiB on the server (`HIVER_BLOB_MAX_BYTES`). Cloudflare Tunnel limits a request to 100 MB, and there is no chunked upload. |
 | Unused input | Deleted after 24 hours; at most 200 per app |
 | Input used by a job | One job only. Kept 7 days (longer while the job is unfinished). |
-| Output | Kept 30 days |
+| Output | Kept 30 days, OCR output 7 days. `DELETE /v1/jobs/{id}` removes files sooner. |
+
+## OCR
+
+Job type `ocr`. Upload the document, then:
+
+```json
+{"job_type":"ocr","params":{"blob_id":"<blob id>","languages":["deu","eng"]}}
+```
+
+`languages` is optional: `deu`, `eng` or both (default).
+
+| Item | Value |
+|---|---|
+| Input | PDF, PNG, JPEG or TIFF (multi-page works), at most 100 MB |
+| `searchable.pdf` | The document with a text layer |
+| `text.json` | `[{"page":1,"text":"…"}]` |
+| `result` | `{"pages":2,"chars":1834}` |
+| Limits | 30 minutes, 2 GB memory |
+
+- PDF pages that already contain text are not OCRed again; their text is still in `text.json`.
+- A signed PDF is processed, but the signature in `searchable.pdf` is no longer valid. Keep your original.
+- A password-protected PDF or another file type fails, ending `DEAD` after 2 attempts.
+- Fetch the outputs, then call `DELETE /v1/jobs/{id}`.
 
 ## Webhooks
 
@@ -198,7 +224,8 @@ There is no call that lists models; ask the admin for the names.
 {"model":"<name>","input":["first text","second text"]}
 ```
 
-1 to 64 strings, 32 KiB each.
+1 to 64 strings, 32 KiB each. The model sets a tighter limit: `bge-m3` takes 8192 tokens per string and returns 1024 numbers. Split longer text (about 15,000 characters per piece is safe).
+Store the model name next to each vector: vectors from different models cannot be compared.
 
 Limits: 256 KiB body, 4 requests in flight per app, 60 seconds of silence before a timeout.
 There is **no fallback to the queue**: on `503 no_node_for_model` wait (`Retry-After`) and try again.
@@ -231,7 +258,8 @@ The handler contract:
 |---|---|
 | Input | `/in/params.json`; each input blob is `/in/<blob id>` (read only) |
 | Output | `/out/result.json`, required, a JSON object of at most 1 MiB |
-| Output files | Up to 8 other regular files in `/out` become `output_blobs` |
+| Output files | Up to 8 other regular files in `/out` become `output_blobs`; the file name (letters, digits, `. _ -`) is kept |
+| Scratch space | `/tmp`, in memory: half the memory limit, at least 256 MB |
 | Success | Exit code 0. Any other code, a timeout or out of memory is a failed attempt. |
 | Sandbox | No network, read-only root file system, user 65534, no capabilities, 256 processes |
 

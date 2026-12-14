@@ -294,6 +294,72 @@ async fn echo_job_runs_in_a_container_and_completes(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn ocr_job_reads_an_image_and_returns_named_files(pool: PgPool) {
+    let _g = SERIAL.lock().await;
+    let e = setup(pool, 30, 30, 3).await;
+    let image = docker(&["image", "inspect", "hiver-ocr:dev", "--format", "{{.Id}}"]).await;
+    assert!(
+        image.starts_with("sha256:"),
+        "build it first: just handler-build"
+    );
+    sqlx::query("UPDATE job_types SET image = $1 WHERE name = 'ocr'")
+        .bind(image)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE apps SET allowed_job_types = '{ocr}'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+
+    let http = reqwest::Client::new();
+    let token = testing::app_token("app-a.access");
+    let send = async |r: reqwest::RequestBuilder| {
+        let r = r.bearer_auth(&token).send().await.unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+        r
+    };
+    let scan = include_bytes!("testdata/scan.jpg").to_vec();
+    let blob: serde_json::Value = send(http.post(format!("{}/v1/blobs", e.url())).body(scan))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let job: serde_json::Value = send(
+        http.post(format!("{}/v1/jobs", e.url()))
+            .header("idempotency-key", "ocr-1")
+            .json(&json!({"job_type": "ocr", "params": {"blob_id": blob["id"]}})),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let id: Uuid = job["id"].as_str().unwrap().parse().unwrap();
+
+    let _agent = e.agent("ocr", 30);
+    e.wait_state(id, "DONE", Duration::from_secs(90)).await;
+    let view: serde_json::Value = send(http.get(format!("{}/v1/jobs/{id}", e.url())))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(view["result"]["pages"], 1);
+    let outputs = view["output_blobs"].as_array().unwrap();
+    let of = |name: &str| {
+        let b = outputs.iter().find(|b| b["name"] == name).unwrap();
+        format!("{}/v1/blobs/{}", e.url(), b["id"].as_str().unwrap())
+    };
+    let text = send(http.get(of("text.json"))).await.text().await.unwrap();
+    assert!(text.contains("99 Euro"), "{text}");
+    let pdf = send(http.get(of("searchable.pdf")))
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn nonzero_exit_is_retried_with_exit_code(pool: PgPool) {
     let _g = SERIAL.lock().await;
     let e = setup(pool, 30, 30, 3).await;

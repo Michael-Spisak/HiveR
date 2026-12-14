@@ -1,6 +1,8 @@
 # AI fit estimate: accuracy
 
-Status: **not measured yet.** No `llama-server` build or real model was available when Step 7 was built. The "done when" item (estimate vs measured RSS for 2 real models, with an error margin) is open.
+Status: **one model measured** (`bge-m3`, CPU, in a container on an ARM Mac). No chat model and no x86 or GPU node yet.
+
+`bge-m3` Q8_0, ctx 8192, llama.cpp b13267: 1506 MiB peak RSS after a 7682-token input. Register it with compute buffer 900 MiB.
 
 ## What the estimate says
 `crates/core/src/fit.rs`. All sizes in MiB, every part rounded up.

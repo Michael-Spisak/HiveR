@@ -61,7 +61,9 @@ impl Llama {
         .arg(model)
         .args(["-c", &ctx.to_string(), "-ngl", &gpu_layers.to_string()]);
         if embed {
-            cmd.arg("--embedding");
+            // An embedding input must fit in one physical batch, which defaults to 512 tokens.
+            let n = ctx.to_string();
+            cmd.args(["--embedding", "-b", &n, "-ub", &n]);
         }
         let child = cmd
             .stdin(Stdio::null())

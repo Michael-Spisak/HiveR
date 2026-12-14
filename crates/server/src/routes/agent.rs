@@ -396,7 +396,7 @@ async fn upload_output(
     body: Body,
 ) -> Result<(StatusCode, Json<BlobCreated>), ApiError> {
     let lease = lease_header(&headers)?;
-    let (app_id, _) = queue::lease_holder(&st.pool, job, lease, node.node_id)
+    let (app_id, job_type) = queue::lease_holder(&st.pool, job, lease, node.node_id)
         .await?
         .ok_or(QueueError::LeaseLost)?;
     let (have,): (i64,) =
@@ -412,6 +412,18 @@ async fn upload_output(
             "too many output blobs",
         ));
     }
+    let name = headers
+        .get("x-blob-name")
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .filter(|n| hiver_core::job::types::is_file_name(n))
+                .ok_or_else(|| ApiError::bad_request("bad x-blob-name"))
+        })
+        .transpose()?;
+    let days = registry()
+        .get(&job_type)
+        .map_or(30, |d| d.defaults.output_days);
     let stored = st
         .blobs
         .write(Box::pin(body.into_data_stream()))
@@ -433,8 +445,8 @@ async fn upload_output(
             }
         })?;
     sqlx::query(
-        "INSERT INTO blobs (id, app_id, job_id, kind, sha256, size_bytes, rel_path, expires_at) \
-         VALUES ($1, $2, $3, 'output', $4, $5, $6, now() + interval '30 days')",
+        "INSERT INTO blobs (id, app_id, job_id, kind, sha256, size_bytes, rel_path, name, expires_at) \
+         VALUES ($1, $2, $3, 'output', $4, $5, $6, $7, now() + make_interval(days => $8))",
     )
     .bind(stored.id)
     .bind(app_id)
@@ -442,6 +454,8 @@ async fn upload_output(
     .bind(&stored.sha256)
     .bind(stored.size)
     .bind(&stored.rel_path)
+    .bind(name)
+    .bind(days)
     .execute(&st.pool)
     .await
     .map_err(db)?;

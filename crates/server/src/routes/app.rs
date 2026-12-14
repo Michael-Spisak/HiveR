@@ -19,7 +19,6 @@ use hiver_core::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use super::{job_view, make_cursor, parse_cursor};
@@ -38,7 +37,7 @@ const MAX_PENDING_INPUTS: i64 = 200;
 pub fn routes(blob_limit: usize) -> Router<AppState> {
     Router::new()
         .route("/jobs", post(create_job).get(list_jobs))
-        .route("/jobs/{id}", get(get_job))
+        .route("/jobs/{id}", get(get_job).delete(purge_job))
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/job-types", get(job_types))
         .route(
@@ -216,6 +215,18 @@ async fn cancel_job(
     ))
 }
 
+/// Delete a finished job and its files now, without waiting for them to expire.
+async fn purge_job(
+    State(st): State<AppState>,
+    AppAuth(app): AppAuth,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    for rel in queue::purge_job(&st.pool, app.app_id, id).await? {
+        st.blobs.remove(&rel).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn job_types(
     State(st): State<AppState>,
     AppAuth(app): AppAuth,
@@ -326,9 +337,9 @@ async fn upload_blob(
 
 /// Stream a stored blob. Shared with the agent routes.
 pub async fn blob_response(st: &AppState, rel_path: &str, size: i64) -> Result<Response, ApiError> {
-    let file = st
+    let content = st
         .blobs
-        .open(rel_path)
+        .read(rel_path)
         .await
         .map_err(|_| ApiError::not_found())?;
     Ok((
@@ -337,7 +348,7 @@ pub async fn blob_response(st: &AppState, rel_path: &str, size: i64) -> Result<R
             (header::CONTENT_LENGTH, size.to_string()),
             (header::CONTENT_DISPOSITION, "attachment".to_owned()),
         ],
-        Body::from_stream(ReaderStream::new(file)),
+        Body::from_stream(content),
     )
         .into_response())
 }

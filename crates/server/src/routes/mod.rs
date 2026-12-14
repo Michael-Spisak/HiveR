@@ -46,6 +46,7 @@ pub fn job_view(j: &Job, blobs: &[OutputBlob]) -> JobView {
             .filter(|b| b.job_id == j.id)
             .map(|b| BlobView {
                 id: b.id,
+                name: b.name.clone(),
                 size: b.size_bytes,
                 sha256: hex::encode(&b.sha256),
             })

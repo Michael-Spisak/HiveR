@@ -12,12 +12,36 @@ Needs: Ubuntu or Debian with systemd, Docker Engine, outbound HTTPS only. No inb
    sudo deploy/linux/install-agent.sh --server-url https://<server> --binary ./hiver-agent \
      --node-token-file ./node-token
    ```
-   Use `--dry-run` first to see every step.
+   Use `--dry-run` first to see every step. Add `--job-types echo,ocr` to take OCR jobs, and `--with-ai` to run models (needs `curl`).
 5. **Check:** `journalctl -u hiver-agent -f`. The node shows up in the dashboard within seconds, with its OS, CPU, RAM and disk.
 
 **Revoking.** `hiverctl node revoke <id>`. The agent gets 401 on its next heartbeat (at most lease/4 seconds), kills its jobs, and exits with code 78. The unit does not restart on 78. To bring the node back, rotate the token (`hiverctl node rotate-token <id>`), replace `/etc/hiver/node-token`, and `systemctl restart hiver-agent`.
 
 **Docker group warning.** The agent user must talk to the Docker socket. Membership of the `docker` group is root-equivalent on that machine. The sandbox flags limit what a job can do, but a bug in the agent would run with that power. Rootless Docker is the safer option and is an open question in the plan (Q: rootless Docker).
+
+## OCR
+
+The image is built by the `ocr-image` GitHub workflow and pushed to `ghcr.io/michael-spisak/hiver-ocr`. Once, after the first build: in GitHub, open the package settings and set its visibility to **public**. Then set the digest from the workflow summary:
+
+```
+PATCH /v1/admin/job-types/ocr   {"image":"ghcr.io/michael-spisak/hiver-ocr@sha256:<digest>"}
+```
+
+Nodes pull it on their first OCR job. A node needs 2 GB of free memory per OCR job.
+
+## Embeddings (`bge-m3`)
+
+Register the model once, then place it on **two nodes** so that one can be off:
+
+```
+hiverctl model add bge-m3 --kind embed --license mit --ctx 8192 \
+  --url https://huggingface.co/gpustack/bge-m3-GGUF/resolve/2d48f1737679ad900d5c26c5aad5410e9c70fdca/bge-m3-Q8_0.gguf \
+  --sha256 950f4a8e5e19477a6d3c26d2f162233c20002c601f75e4b002e3239997821167 \
+  --size-bytes 634553760 --layers 24 --kv-bytes-per-token 0 --compute-buffer-mb 900
+hiverctl placement add --model <model id> --node <node id> --ctx 8192
+```
+
+A node needs about 1.5 GB of free memory for it. `--with-ai` installs the CPU build of `llama-server`; GPU builds come with the Windows installer.
 
 ## Schedule
 
@@ -55,6 +79,7 @@ Give yourself the `admin` role. Keep the client secret.
 | Server variable | Value |
 |---|---|
 | `HIVER_PUBLIC_URL` | `https://<server>` |
+| `HIVER_MASTER_KEY` or `_FILE` | 64 hex characters. Encrypts stored files and webhook secrets: **back it up**, without it they are lost. |
 | `HIVER_SSO_CLIENT_SECRET` or `_FILE` | from the SSO |
 | `HIVER_SSO_ISSUER` | default `https://auth.michael-spisak.com` |
 | `HIVER_SSO_CLIENT_ID` | default `hiver` |

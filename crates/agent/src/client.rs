@@ -152,9 +152,14 @@ impl Client {
             .await
             .map_err(|e| ClientError::Blob(e.to_string()))?;
         let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
-        let resp = self
+        let mut req = self
             .http
-            .post(format!("{}/v1/agent/jobs/{job}/blobs", self.base))
+            .post(format!("{}/v1/agent/jobs/{job}/blobs", self.base));
+        let name = path.file_name().and_then(|n| n.to_str());
+        if let Some(n) = name.filter(|n| hiver_core::job::types::is_file_name(n)) {
+            req = req.header("x-blob-name", n);
+        }
+        let resp = req
             .headers(self.headers.clone())
             .header("x-lease-token", lease.to_string())
             .header("content-length", size)

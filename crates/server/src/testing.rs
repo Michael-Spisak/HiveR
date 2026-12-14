@@ -112,7 +112,11 @@ pub async fn state(pool: PgPool) -> AppState {
         pool,
         auth: auth(),
         limiter: Arc::new(RateLimiter::default()),
-        blobs: Arc::new(BlobStore::new(dir, 1024 * 1024).await.expect("blob dir")),
+        blobs: Arc::new(
+            BlobStore::new(dir, 1024 * 1024, &[7; 32])
+                .await
+                .expect("blob dir"),
+        ),
         crypto: Arc::new(Crypto::new(&[9; 32])),
         lease_secs: 60,
         hub: Default::default(),

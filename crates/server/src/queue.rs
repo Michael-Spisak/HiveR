@@ -34,6 +34,8 @@ pub enum QueueError {
     LeaseLost,
     #[error("job not found")]
     NotFound,
+    #[error("job is not finished")]
+    NotFinished,
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error(transparent)]
@@ -936,17 +938,48 @@ pub async fn get_job(
     .await?)
 }
 
+/// Remove a finished job with its input and output blobs. Returns the files to delete.
+pub async fn purge_job(pool: &PgPool, app_id: Uuid, id: Uuid) -> Result<Vec<String>, QueueError> {
+    let mut tx = pool.begin().await?;
+    let (state,): (String,) =
+        sqlx::query_as("SELECT state FROM jobs WHERE id = $1 AND app_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(app_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(QueueError::NotFound)?;
+    if !matches!(state.as_str(), "DONE" | "DEAD" | "CANCELED") {
+        return Err(QueueError::NotFinished);
+    }
+    let files: Vec<(String,)> = sqlx::query_as(
+        "DELETE FROM blobs b WHERE b.job_id = $1 \
+           OR (EXISTS (SELECT 1 FROM job_inputs i WHERE i.blob_id = b.id AND i.job_id = $1) \
+               AND NOT EXISTS (SELECT 1 FROM job_inputs i WHERE i.blob_id = b.id AND i.job_id <> $1)) \
+         RETURNING b.rel_path",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM jobs WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(files.into_iter().map(|f| f.0).collect())
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct OutputBlob {
     pub job_id: Uuid,
     pub id: Uuid,
     pub size_bytes: i64,
     pub sha256: Vec<u8>,
+    pub name: Option<String>,
 }
 
 pub async fn output_blobs(pool: &PgPool, job_ids: &[Uuid]) -> Result<Vec<OutputBlob>, QueueError> {
     Ok(sqlx::query_as(
-        "SELECT job_id, id, size_bytes, sha256 FROM blobs \
+        "SELECT job_id, id, size_bytes, sha256, name FROM blobs \
          WHERE job_id = ANY($1) AND kind = 'output' AND expires_at > now() ORDER BY created_at",
     )
     .bind(job_ids)

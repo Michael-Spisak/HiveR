@@ -65,6 +65,7 @@ async fn purge_follows_the_retention_rules(pool: PgPool) {
     let store = BlobStore::new(
         std::env::temp_dir().join(format!("hiver-m-{}", Uuid::new_v4())),
         1 << 20,
+        &[7; 32],
     )
     .await
     .unwrap();
@@ -135,6 +136,7 @@ async fn old_sent_outbox_rows_of_live_jobs_are_purged(pool: PgPool) {
     let store = BlobStore::new(
         std::env::temp_dir().join(format!("hiver-m-{}", Uuid::new_v4())),
         1 << 20,
+        &[7; 32],
     )
     .await
     .unwrap();
@@ -220,6 +222,7 @@ async fn expired_output_blob_of_an_unfinished_job_is_kept(pool: PgPool) {
     let store = BlobStore::new(
         std::env::temp_dir().join(format!("hiver-m-{}", Uuid::new_v4())),
         1 << 20,
+        &[7; 32],
     )
     .await
     .unwrap();

@@ -476,7 +476,13 @@ impl Agent {
         let outcome = self.sandbox.run(&spec, &active.stop).await;
 
         let report = match outcome {
-            Err(e) => internal(e.to_string()),
+            // Docker or the registry had a problem: another attempt or node may succeed.
+            Err(e) => Report::Fail {
+                kind: FailKind::Internal,
+                retryable: true,
+                exit_code: None,
+                message: e.to_string(),
+            },
             Ok(RunOutcome::TimedOut) => Report::Fail {
                 kind: FailKind::Timeout,
                 retryable: true,
@@ -571,6 +577,23 @@ fn sample_metrics(sys: &mut sysinfo::System) -> NodeMetrics {
             .map(|d| i64::try_from(d.available_space() / 1_048_576).unwrap_or(0))
             .max()
             .unwrap_or(0),
+    }
+}
+
+/// A crash can leave job folders, with the job's files in them. Remove them at startup.
+pub async fn remove_leftovers(work_dir: &std::path::Path) {
+    let Ok(mut rd) = tokio::fs::read_dir(work_dir).await else {
+        return;
+    };
+    while let Ok(Some(e)) = rd.next_entry().await {
+        let name = e.file_name();
+        let is_job = name
+            .to_str()
+            .and_then(|n| n.get(..36))
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+        if is_job && let Err(err) = tokio::fs::remove_dir_all(e.path()).await {
+            tracing::warn!(dir = %e.path().display(), error = %err, "could not remove old job folder");
+        }
     }
 }
 

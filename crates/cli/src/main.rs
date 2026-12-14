@@ -231,6 +231,9 @@ enum ModelCmd {
         license: String,
         #[arg(long)]
         ctx: Option<i32>,
+        /// Memory llama-server needs besides the weights. Default 512.
+        #[arg(long)]
+        compute_buffer_mb: Option<i32>,
     },
     Enable {
         id: String,
@@ -561,11 +564,11 @@ async fn main() {
             Cmd::Node(NodeCmd::Drain { id, state }) => (Method::POST, format!("/nodes/{id}/drain"), Some(json!({ "draining": state == "on" }))),
             Cmd::Node(NodeCmd::Vram { id, mb }) => (Method::PATCH, format!("/nodes/{id}"), Some(json!({ "vram_mb": mb }))),
             Cmd::Model(ModelCmd::List) => (Method::GET, "/models".into(), None),
-            Cmd::Model(ModelCmd::Add { name, kind, url, sha256, size_bytes, layers, kv_bytes_per_token, license, ctx }) => (
+            Cmd::Model(ModelCmd::Add { name, kind, url, sha256, size_bytes, layers, kv_bytes_per_token, license, ctx, compute_buffer_mb }) => (
                 Method::POST,
                 "/models".into(),
                 Some(json!({ "name": name, "kind": kind, "file_url": url, "sha256": sha256, "size_bytes": size_bytes,
-                             "n_layers": layers, "kv_bytes_per_token": kv_bytes_per_token, "license": license, "default_ctx": ctx })),
+                             "n_layers": layers, "kv_bytes_per_token": kv_bytes_per_token, "license": license, "default_ctx": ctx, "compute_buffer_mb": compute_buffer_mb })),
             ),
             Cmd::Model(ModelCmd::Enable { id }) => (Method::PATCH, format!("/models/{id}"), Some(json!({ "enabled": true }))),
             Cmd::Model(ModelCmd::Disable { id }) => (Method::PATCH, format!("/models/{id}"), Some(json!({ "enabled": false }))),

@@ -6,8 +6,9 @@ use bollard::{
     Docker,
     models::{ContainerCreateBody, HostConfig},
     query_parameters::{
-        CreateContainerOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
-        RemoveContainerOptionsBuilder, WaitContainerOptionsBuilder,
+        CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectImageOptions,
+        ListContainersOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
+        WaitContainerOptionsBuilder,
     },
 };
 use futures_util::StreamExt;
@@ -88,6 +89,10 @@ impl Sandbox {
         if !is_pinned(spec.image) {
             return Err(SandboxError::UnpinnedImage(spec.image.to_owned()));
         }
+        tokio::select! {
+            r = self.ensure_image(spec.image) => r?,
+            () = stop.cancelled() => return Ok(RunOutcome::Killed),
+        }
         let name = Self::name_for(spec.job_id, spec.attempt);
         let mem = spec.mem_mb * 1024 * 1024;
         let host = HostConfig {
@@ -103,9 +108,10 @@ impl Sandbox {
             memory: Some(mem),
             memory_swap: Some(mem), // no swap
             nano_cpus: Some(spec.cpu_millis * 1_000_000),
+            // Counts against the memory limit, and nothing of a job survives on the host disk.
             tmpfs: Some(HashMap::from([(
                 "/tmp".to_owned(),
-                "rw,noexec,nosuid,size=256m".to_owned(),
+                format!("rw,noexec,nosuid,size={}m", (spec.mem_mb / 2).max(256)),
             )])),
             ..Default::default()
         };
@@ -137,6 +143,28 @@ impl Sandbox {
             )
             .await;
         result
+    }
+
+    /// Pull a registry image that is not on this machine yet. The digest pins what arrives.
+    /// A bare image id (`sha256:...`) is a local build and cannot be pulled.
+    async fn ensure_image(&self, image: &str) -> Result<(), SandboxError> {
+        if !image.contains("@sha256:")
+            || self
+                .docker
+                .inspect_image(image, None::<InspectImageOptions>)
+                .await
+                .is_ok()
+        {
+            return Ok(());
+        }
+        let opts = CreateImageOptionsBuilder::default()
+            .from_image(image)
+            .build();
+        let mut pull = self.docker.create_image(Some(opts), None, None);
+        while let Some(step) = pull.next().await {
+            step?;
+        }
+        Ok(())
     }
 
     async fn start_and_wait(

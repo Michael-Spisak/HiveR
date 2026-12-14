@@ -49,6 +49,11 @@ impl From<QueueError> for ApiError {
     fn from(e: QueueError) -> Self {
         use QueueError::*;
         match e {
+            NotFinished => Self::new(
+                StatusCode::CONFLICT,
+                "not_finished",
+                "cancel the job or wait for it to finish",
+            ),
             LeaseLost => Self::new(
                 StatusCode::CONFLICT,
                 "lease_lost",

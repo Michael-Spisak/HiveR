@@ -14,6 +14,17 @@ pub struct Defaults {
     pub cpu_millis: i32,
     pub slots: i32,
     pub max_attempts: i32,
+    /// How long output files are kept.
+    pub output_days: i32,
+}
+
+/// A plain file name: safe to store, echo back and create on disk.
+pub fn is_file_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 100
+        && !n.starts_with('.')
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 pub struct JobTypeDef {
@@ -93,31 +104,73 @@ impl Registry {
 
 pub fn registry() -> &'static Registry {
     static R: OnceLock<Registry> = OnceLock::new();
-    R.get_or_init(|| {
-        Registry(vec![JobTypeDef::new(
-            "echo",
-            "Test handler: returns its parameters. Optional sleep (s) and exit code.",
-            json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "hello": {"type": "string", "maxLength": 256},
-                    "sleep": {"type": "integer", "minimum": 0, "maximum": 600},
-                    "exit":  {"type": "integer", "minimum": 0, "maximum": 255},
-                    "blob_id": {"type": "string", "format": "uuid"}
+    R.get_or_init(|| Registry(vec![echo(), ocr()]))
+}
+
+fn echo() -> JobTypeDef {
+    JobTypeDef::new(
+        "echo",
+        "Test handler: returns its parameters. Optional sleep (s) and exit code.",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "hello": {"type": "string", "maxLength": 256},
+                "sleep": {"type": "integer", "minimum": 0, "maximum": 600},
+                "exit":  {"type": "integer", "minimum": 0, "maximum": 255},
+                "blob_id": {"type": "string", "format": "uuid"}
+            }
+        }),
+        json!({"type": "object"}),
+        &["blob_id"],
+        Defaults {
+            timeout_secs: 60,
+            mem_mb: 64,
+            cpu_millis: 500,
+            slots: 1,
+            max_attempts: 3,
+            output_days: 30,
+        },
+    )
+}
+
+fn ocr() -> JobTypeDef {
+    JobTypeDef::new(
+        "ocr",
+        "OCR of a PDF, PNG, JPEG or TIFF. Outputs searchable.pdf and text.json.",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["blob_id"],
+            "properties": {
+                "blob_id": {"type": "string", "format": "uuid"},
+                "languages": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {"enum": ["deu", "eng"]}
                 }
-            }),
-            json!({"type": "object"}),
-            &["blob_id"],
-            Defaults {
-                timeout_secs: 60,
-                mem_mb: 64,
-                cpu_millis: 500,
-                slots: 1,
-                max_attempts: 3,
-            },
-        )])
-    })
+            }
+        }),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["pages", "chars"],
+            "properties": {
+                "pages": {"type": "integer", "minimum": 1},
+                "chars": {"type": "integer", "minimum": 0}
+            }
+        }),
+        &["blob_id"],
+        Defaults {
+            timeout_secs: 1800,
+            mem_mb: 2048,
+            cpu_millis: 2000,
+            slots: 1,
+            max_attempts: 2,
+            output_days: 7,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -165,6 +218,28 @@ mod tests {
         let id = uuid::Uuid::new_v4();
         assert_eq!(d.blob_ids(&json!({"blob_id": id.to_string()})), vec![id]);
         assert!(d.blob_ids(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn ocr_params_and_file_names() {
+        let d = registry().get("ocr").unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(d.validate_params(&json!({"blob_id": id})).is_ok());
+        assert!(
+            d.validate_params(&json!({"blob_id": id, "languages": ["eng"]}))
+                .is_ok()
+        );
+        for bad in [
+            json!({}),
+            json!({"blob_id": id, "languages": []}),
+            json!({"blob_id": id, "languages": ["deu+--help"]}),
+        ] {
+            assert!(d.validate_params(&bad).is_err(), "{bad}");
+        }
+        assert!(is_file_name("searchable.pdf"));
+        for bad in ["", ".hidden", "../x", "a/b", "a b", "x\n", &"a".repeat(101)] {
+            assert!(!is_file_name(bad), "{bad:?}");
+        }
     }
 
     #[test]
