@@ -1,19 +1,29 @@
-# Adding a Linux node
+# Adding a node
 
-Needs: Ubuntu or Debian with systemd, Docker Engine, outbound HTTPS only. No inbound ports.
+## Linux (Debian 12+, Ubuntu 22.04+)
 
-1. **Server side (admin).** Make the node and its token:
-   - `hiverctl --url https://<server> node create node-2`
-   - The command prints the node token (`hvr_node_...`) once. Save it.
-2. **Build the agent** (on any Linux x86_64 machine with Rust): `cargo build --release -p hiver-agent`. Copy `target/release/hiver-agent` and `deploy/linux/*` to the node.
-3. **Put the node token in a file** (mode 0600).
-4. **Install:**
+Needs outbound HTTPS only. No inbound ports.
+
+1. On the server: `hiver-node-add <name>`. It prints the node token once.
+2. On the machine:
    ```
-   sudo deploy/linux/install-agent.sh --server-url https://<server> --binary ./hiver-agent \
-     --node-token-file ./node-token
+   curl -fsSLo hiver-install.sh https://<server>/install.sh && sudo bash hiver-install.sh
    ```
-   Use `--dry-run` first to see every step. Add `--job-types echo,ocr` to take OCR jobs, and `--with-ai` to run models (needs `curl`).
-5. **Check:** `journalctl -u hiver-agent -f`. The node shows up in the dashboard within seconds, with its OS, CPU, RAM and disk.
+3. Answer the two questions (server address, token). It installs Docker and the agent, offers the AI option and keeps the machine awake, then waits until the node is online. It starts by itself after every boot.
+
+Running it again is safe. The agent comes from the server, which builds it during `update.sh`.
+
+Turn on disk encryption when you install the operating system: jobs put documents on the disk while they run.
+
+## Windows 11
+
+**Not ready.** Whether a node can start with nobody logged in has to be proven on one of your laptops first (`windows-sandbox-decision.md`). Copy `deploy/windows/spike.ps1` to the laptop, then in an administrator PowerShell:
+
+```
+powershell -ExecutionPolicy Bypass -File .\spike.ps1
+```
+
+Restart, wait 3 minutes before logging in, then run it with `-Report`. `-Cleanup` removes everything it made.
 
 **Revoking.** `hiverctl node revoke <id>`. The agent gets 401 on its next heartbeat (at most lease/4 seconds), kills its jobs, and exits with code 78. The unit does not restart on 78. To bring the node back, rotate the token (`hiverctl node rotate-token <id>`), replace `/etc/hiver/node-token`, and `systemctl restart hiver-agent`.
 
@@ -21,17 +31,13 @@ Needs: Ubuntu or Debian with systemd, Docker Engine, outbound HTTPS only. No inb
 
 ## OCR
 
-The image is built by the `ocr-image` GitHub workflow and pushed to `ghcr.io/michael-spisak/hiver-ocr`. Once, after the first build: in GitHub, open the package settings and set its visibility to **public**. Then set the digest from the workflow summary:
+The image is built by the `ocr-image` GitHub workflow and pushed to `ghcr.io/michael-spisak/hiver-ocr`. **Once:** open the package's settings on GitHub and set its visibility to **public**, or nodes cannot download it. The server already knows the digest; nodes pull it on their first OCR job. A node needs 2 GB of free memory per OCR job.
 
-```
-PATCH /v1/admin/job-types/ocr   {"image":"ghcr.io/michael-spisak/hiver-ocr@sha256:<digest>"}
-```
-
-Nodes pull it on their first OCR job. A node needs 2 GB of free memory per OCR job.
+After changing `handlers/ocr`, put the new digest (shown in the workflow summary) into `OCR_IMAGE` in `crates/core/src/job/types.rs`.
 
 ## Embeddings (`bge-m3`)
 
-Register the model once, then place it on **two nodes** so that one can be off:
+With `hiverctl` (see `server-setup.md`), register the model once, then place it on **two nodes** so that one can be off:
 
 ```
 hiverctl model add bge-m3 --kind embed --license mit --ctx 8192 \
@@ -61,32 +67,4 @@ A window past midnight is two windows, as above; touching windows count as one r
 
 **Clock:** the agent uses its own clock. Keep NTP on. A wrong clock only moves when the agent drains; the server's gate still holds.
 
-
-## Server settings and SSO
-
-In the SSO admin area, add an app:
-
-| Field | Value |
-|---|---|
-| App ID | `hiver` |
-| Redirect URL | `https://<server>/auth/callback` |
-| Sign-out notice URL | `https://<server>/auth/backchannel-logout` |
-| Account-deleted notice URL | `https://<server>/auth/user-deleted` |
-| Roles | `admin` |
-
-Give yourself the `admin` role. Keep the client secret.
-
-| Server variable | Value |
-|---|---|
-| `HIVER_PUBLIC_URL` | `https://<server>` |
-| `HIVER_MASTER_KEY` or `_FILE` | 64 hex characters. Encrypts stored files and webhook secrets: **back it up**, without it they are lost. |
-| `HIVER_SSO_CLIENT_SECRET` or `_FILE` | from the SSO |
-| `HIVER_SSO_ISSUER` | default `https://auth.michael-spisak.com` |
-| `HIVER_SSO_CLIENT_ID` | default `hiver` |
-| `HIVER_UI_AUTH` | default `sso`; `none` only for a local look (`just dev`) |
-
-With `none`, requests that carry `cf-ray` or `cf-connecting-ip` are still refused, so a tunnel pointed at the port does not expose the dashboard. The landing page at `/` is always public.
-
-`hiverctl` needs its own SSO app: tick **Service client**, allowed audience `hiver`, allowed scope `hiver:admin`. Then set `HIVERCTL_CLIENT_ID` and `HIVERCTL_CLIENT_SECRET`. That secret is full admin access; create it only if you use `hiverctl`.
-
-Cloudflare: the tunnel points at `http://127.0.0.1:8080`. No Access application is needed.
+Server settings and SSO: `server-setup.md`.

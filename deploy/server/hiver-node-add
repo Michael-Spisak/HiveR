@@ -1,0 +1,5 @@
+#!/bin/sh
+# Register a worker node and print its token (shown once).
+[ $# -eq 1 ] || { echo "usage: hiver-node-add <name>" >&2; exit 2; }
+exec runuser -u hiver -- env 'DATABASE_URL=postgres:///hiver?host=/var/run/postgresql&user=hiver' \
+  /usr/local/bin/hiver-server node add "$1"

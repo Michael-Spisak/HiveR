@@ -7,7 +7,7 @@ For developers who connect an existing app to HiveR. Written from the code on 20
 - HiveR is **not deployed**. There is no server URL yet. This guide uses `https://hiver.example.com`.
 - Job types: **`ocr`** (see "OCR") and `echo`, a test handler. Other work needs a new job type (see "Add a job type").
 - AI chat and embeddings work only after an admin registers a model and places it on a node.
-- There is no server install script or tunnel config yet. Only the Linux agent has one (`node-setup.md`).
+- Setup: `server-setup.md` and `node-setup.md`.
 
 ## The system
 

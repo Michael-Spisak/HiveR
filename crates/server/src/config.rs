@@ -20,6 +20,7 @@ pub struct Config {
     pub blob_max_bytes: u64,
     /// The dashboard needs an SSO login unless `HIVER_UI_AUTH=none` (local look only).
     pub ui_login: bool,
+    pub node_bundle: Option<PathBuf>,
 }
 
 /// Read `NAME`, or the file named by `NAME_FILE`. Refuses group/other-readable secret files.
@@ -121,6 +122,7 @@ impl Config {
                 .map_err(|_| "HIVER_BLOB_MAX_BYTES")?
                 .unwrap_or(256 * 1024 * 1024),
             ui_login,
+            node_bundle: std::env::var_os("HIVER_NODE_BUNDLE").map(PathBuf::from),
         })
     }
 }

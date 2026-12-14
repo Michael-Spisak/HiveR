@@ -121,5 +121,6 @@ pub async fn state(pool: PgPool) -> AppState {
         lease_secs: 60,
         hub: Default::default(),
         ui_login: true,
+        node_bundle: None,
     }
 }

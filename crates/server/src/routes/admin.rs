@@ -305,13 +305,29 @@ async fn create_node(
     AdminAuth(a): AdminAuth,
     ApiJson(r): ApiJson<CreateNode>,
 ) -> Result<(StatusCode, Json<NodeCreated>), ApiError> {
+    let (row, token) = add_node(&st.pool, &a.email, &r.name).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(NodeCreated {
+            node: row.into(),
+            token,
+        }),
+    ))
+}
+
+/// Also used by `hiver-server node add`. The token is returned once and only its hash is stored.
+async fn add_node(
+    pool: &sqlx::PgPool,
+    actor: &str,
+    name: &str,
+) -> Result<(NodeRow, String), ApiError> {
     let k = keys::generate();
-    let mut tx = st.pool.begin().await.map_err(db)?;
+    let mut tx = pool.begin().await.map_err(db)?;
     let row: NodeRow = sqlx::query_as(concat!(
         "INSERT INTO nodes (name, token_prefix, token_hash) VALUES ($1, $2, $3) RETURNING ",
         node_cols!()
     ))
-    .bind(&r.name)
+    .bind(name)
     .bind(&k.prefix)
     .bind(&k.hash)
     .fetch_one(&mut *tx)
@@ -319,20 +335,19 @@ async fn create_node(
     .map_err(db)?;
     audit_tx(
         &mut tx,
-        &a.email,
+        actor,
         "node.create",
         ("node", &row.id.to_string()),
         json!({ "name": row.name }),
     )
     .await?;
     tx.commit().await.map_err(db)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(NodeCreated {
-            node: row.into(),
-            token: k.display,
-        }),
-    ))
+    Ok((row, k.display))
+}
+
+/// Add a node from the server's shell, for setups without `hiverctl`. Returns its token.
+pub async fn add_node_from_shell(pool: &sqlx::PgPool, name: &str) -> Result<String, ApiError> {
+    Ok(add_node(pool, "server-shell", name).await?.1)
 }
 
 async fn list_nodes(

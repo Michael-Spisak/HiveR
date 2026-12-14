@@ -1565,3 +1565,44 @@ async fn admin_replays_dead_jobs(pool: PgPool) {
         "PENDING"
     );
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn installer_can_check_its_token_and_fetch_the_bundle(pool: PgPool) {
+    let token = hiver_server::routes::admin::add_node_from_shell(&pool, "laptop-1")
+        .await
+        .unwrap();
+    let file = std::env::temp_dir().join(format!("hiver-bundle-{}", Uuid::new_v4()));
+    std::fs::write(&file, b"tarball").unwrap();
+    let mut state = hiver_server::testing::state(pool).await;
+    state.node_bundle = Some(file.clone());
+    let r = hiver_server::app::router(state);
+    let bearer = format!("Bearer {token}");
+    let get = async |uri: &str, auth: &str| {
+        let req = Request::builder()
+            .uri(uri)
+            .header("authorization", auth)
+            .header("cf-connecting-ip", "203.0.113.9")
+            .body(Body::empty())
+            .unwrap();
+        send(&r, req).await
+    };
+
+    let me = get("/v1/agent/me", &bearer).await;
+    assert_eq!(me.json()["name"], "laptop-1");
+    assert_eq!(me.json()["seen_secs_ago"], json!(null));
+    assert_eq!(get("/v1/agent/bundle", &bearer).await.body, b"tarball");
+    for uri in ["/v1/agent/me", "/v1/agent/bundle"] {
+        assert_eq!(
+            get(uri, "Bearer hvr_node_nope").await.status,
+            StatusCode::UNAUTHORIZED,
+            "{uri}"
+        );
+    }
+    let script = get("/install.sh", "").await;
+    let script = String::from_utf8(script.body).unwrap();
+    assert!(
+        script.contains("DEFAULT_URL=\"https://hiver.test\""),
+        "{script}"
+    );
+    let _ = std::fs::remove_file(file);
+}

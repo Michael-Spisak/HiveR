@@ -14,6 +14,12 @@ use sqlx::postgres::PgPoolOptions;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => {}
+        ["node", "add", name] => return node_add(name).await,
+        _ => return Err("usage: hiver-server [node add <name>]".into()),
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -93,6 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         lease_secs: cfg.lease_secs,
         hub: Default::default(),
         ui_login: cfg.ui_login,
+        node_bundle: cfg.node_bundle.clone(),
     };
     if !cfg.ui_login {
         tracing::warn!(
@@ -106,5 +113,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
+    Ok(())
+}
+
+/// `hiver-server node add <name>`: needs only DATABASE_URL.
+async fn node_add(name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if !hiver_core::job::types::is_file_name(name) {
+        return Err("node name: letters, digits and . _ - only".into());
+    }
+    let url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required")?;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let token = hiver_server::routes::admin::add_node_from_shell(&pool, name)
+        .await
+        .map_err(|_| "could not add the node (is the name already used?)")?;
+    println!("Node token for {name}. It is shown once; the installer asks for it:\n{token}");
     Ok(())
 }

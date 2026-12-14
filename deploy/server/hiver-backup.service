@@ -1,0 +1,11 @@
+[Unit]
+Description=HiveR database dump
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=hiver
+Group=hiver
+UMask=0077
+# Stored files are not part of the dump: they expire within days.
+ExecStart=/bin/sh -c 'pg_dump -Fc -f "/var/backups/hiver/hiver-$$(date +%%F-%%H%%M).dump" hiver && find /var/backups/hiver -name "*.dump" -mtime +14 -delete'

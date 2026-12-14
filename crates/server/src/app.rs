@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderName, HeaderValue},
     routing::get,
 };
@@ -27,6 +27,8 @@ pub struct AppState {
     pub hub: crate::ai_hub::Hub,
     /// Dashboard needs an SSO login. When false it is open (the Cloudflare-header guard still applies).
     pub ui_login: bool,
+    /// Archive a new node downloads. `None`: the installer cannot be used.
+    pub node_bundle: Option<std::path::PathBuf>,
 }
 
 /// JSON bodies are capped at 1 MiB. Blob routes set their own, larger cap.
@@ -39,10 +41,17 @@ fn header(name: &'static str, value: &'static str) -> SetResponseHeaderLayer<Hea
     )
 }
 
+/// The node installer, with this server's address filled in. It holds no secrets.
+async fn install_script(State(st): State<AppState>) -> String {
+    include_str!("../../../deploy/linux/bootstrap.sh")
+        .replace("__SERVER_URL__", &st.auth.public_url)
+}
+
 pub fn router(state: AppState) -> Router {
     let blob_limit = usize::try_from(state.blobs.max_bytes).unwrap_or(usize::MAX);
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/install.sh", get(install_script))
         .nest("/v1", routes::app::routes(blob_limit))
         .nest("/v1/ai", routes::ai::routes())
         .nest("/v1/agent", routes::agent::routes(blob_limit))

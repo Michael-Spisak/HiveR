@@ -35,6 +35,8 @@ pub struct JobTypeDef {
     /// Names of parameters that hold input blob ids. They must belong to the calling app.
     pub blob_params: &'static [&'static str],
     pub defaults: Defaults,
+    /// Published handler, pinned by digest. Used until an admin sets another one.
+    pub image: Option<&'static str>,
     params: Validator,
     result: Validator,
 }
@@ -69,6 +71,7 @@ impl JobTypeDef {
             result_schema,
             blob_params,
             defaults,
+            image: None,
         }
     }
 
@@ -134,8 +137,11 @@ fn echo() -> JobTypeDef {
     )
 }
 
+// From the `ocr-image` workflow run. Bump it after changing `handlers/ocr`.
+const OCR_IMAGE: &str = "ghcr.io/michael-spisak/hiver-ocr@sha256:d6240ac8ce33407eaa291788c3522351b8b378b13e24bc1e407e5f7ba5d3c8c9";
+
 fn ocr() -> JobTypeDef {
-    JobTypeDef::new(
+    let def = JobTypeDef::new(
         "ocr",
         "OCR of a PDF, PNG, JPEG or TIFF. Outputs searchable.pdf and text.json.",
         json!({
@@ -170,7 +176,11 @@ fn ocr() -> JobTypeDef {
             max_attempts: 2,
             output_days: 7,
         },
-    )
+    );
+    JobTypeDef {
+        image: Some(OCR_IMAGE),
+        ..def
+    }
 }
 
 #[cfg(test)]

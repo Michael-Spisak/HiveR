@@ -18,6 +18,8 @@ The agent needs a Docker API it can reach from a service that starts at boot wit
 
 Windows-only duties (Windows Update through the WUA API, reboot flow, GPU model host if CUDA/Vulkan on the host is needed) belong to a separate native service in Step 9. It talks to the same server with its own node identity.
 
+**2026-12-14:** `deploy/windows/spike.ps1` runs items 2, 3 and 7. It uses a dedicated local account (`hiver-node`) instead of SYSTEM, because WSL distributions belong to one user.
+
 ## Spike checklist (about an hour, needs the machine)
 1. Windows 11 Pro or Home? WSL2 works on both. Record it.
 2. `wsl --install -d Ubuntu`, enable systemd in `/etc/wsl.conf`, install Docker Engine.

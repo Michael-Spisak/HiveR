@@ -41,6 +41,8 @@ const MAX_OUTPUTS_PER_JOB: i64 = 8;
 
 pub fn routes(blob_limit: usize) -> Router<AppState> {
     Router::new()
+        .route("/me", axum::routing::get(me))
+        .route("/bundle", axum::routing::get(bundle))
         .route("/register", post(register))
         .route("/claim", post(claim))
         .route("/heartbeat", post(heartbeat))
@@ -385,6 +387,34 @@ async fn fail(
     Ok(Json(FailResponse {
         state: state.to_string(),
     }))
+}
+
+/// Who am I, and have I reported lately? The installer checks the token and the result with this.
+async fn me(
+    State(st): State<AppState>,
+    NodeAuth(node): NodeAuth,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (name, seen): (String, Option<i64>) = sqlx::query_as(
+        "SELECT name, extract(epoch FROM now() - last_seen_at)::bigint FROM nodes WHERE id = $1",
+    )
+    .bind(node.node_id)
+    .fetch_one(&st.pool)
+    .await
+    .map_err(db)?;
+    Ok(Json(json!({ "name": name, "seen_secs_ago": seen })))
+}
+
+/// The agent and its installer files, built on the server by `deploy/server/update.sh`.
+async fn bundle(State(st): State<AppState>, NodeAuth(_): NodeAuth) -> Result<Response, ApiError> {
+    let path = st.node_bundle.as_deref().ok_or_else(ApiError::not_found)?;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/gzip")],
+        Body::from_stream(tokio_util::io::ReaderStream::new(file)),
+    )
+        .into_response())
 }
 
 /// Agent uploads an output file for a job it holds the lease on.

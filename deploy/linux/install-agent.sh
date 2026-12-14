@@ -34,7 +34,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$DRY" = 1 ] || [ "$(id -u)" = 0 ] || die "run as root"
-case "$SERVER_URL" in https://*) ;; *) die "--server-url must be https://..." ;; esac
+case "$SERVER_URL" in https://*|http://127.0.0.1:*) ;; *) die "--server-url must be https://..." ;; esac
 [[ "$JOB_TYPES" =~ ^[a-z0-9_,-]+$ ]] || die "--job-types: letters, digits, _ - and commas only"
 [[ "$MAX_SLOTS" =~ ^[0-9]+$ ]] || die "--max-slots must be a number"
 [ -f "$BINARY" ] || die "--binary not found: $BINARY"
@@ -95,6 +95,7 @@ fi
 run install -m 0640 -o root -g hiver-agent "$ENV_TMP" /etc/hiver/agent.env
 run install -m 0644 "$SVC_SRC" /etc/systemd/system/hiver-agent.service
 run systemctl daemon-reload
-run systemctl enable --now hiver-agent
+run systemctl enable hiver-agent
+run systemctl restart hiver-agent   # also picks up a new binary or token on a second run
 echo "Installed. Watch it register:  journalctl -u hiver-agent -f"
 echo "NOTE: the docker group is root-equivalent on this machine. See docs/node-setup.md."
