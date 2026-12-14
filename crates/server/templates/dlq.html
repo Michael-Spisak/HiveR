@@ -1,0 +1,6 @@
+{% if rows.is_empty() %}<p class="muted">No dead jobs.</p>{% else %}
+<table><thead><tr><th>Job</th><th>App</th><th>Type</th><th>Attempts</th><th>Last error</th><th>Died</th><th></th></tr></thead><tbody>
+{% for r in rows %}<tr><td class="mono">{{ r.job_id }}</td><td>{{ r.app }}</td><td>{{ r.job_type }}</td><td>{{ r.attempt }}</td><td class="err">{{ r.error() }}</td><td>{{ r.age() }} ago</td>
+<td><button hx-post="/ui/dlq/{{ r.job_id }}/replay" hx-target="#dlq" hx-confirm="Replay this job?">Replay</button>
+<button class="danger" hx-post="/ui/dlq/{{ r.job_id }}/discard" hx-target="#dlq" hx-confirm="Discard this job for good?">Discard</button></td></tr>{% endfor %}
+</tbody></table>{% endif %}

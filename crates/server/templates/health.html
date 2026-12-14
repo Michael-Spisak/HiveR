@@ -1,0 +1,6 @@
+<div class="cards">
+<div class="card {% if h.reaper_lag > 15 %}bad{% endif %}"><b>{{ h.reaper_lag }}s</b>reaper lag</div>
+<div class="card {% if h.oldest_pending > 60 %}warn{% endif %}"><b>{{ oldest }}</b>oldest waiting job</div>
+<div class="card"><b>{{ h.webhook_pending }}</b>webhooks pending</div>
+<div class="card {% if h.webhook_failed > 0 %}bad{% endif %}"><b>{{ h.webhook_failed }}</b>webhooks failed</div>
+</div>

@@ -1,0 +1,26 @@
+[package]
+name = "hiver-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ed25519-dalek = "3.0.0"
+hex = "0.4.3"
+hmac = "0.13.0"
+jiff = { version = "0.2.46", features = ["tzdb-bundle-always"] }
+jsonschema = { version = "0.66.0", default-features = false }
+rand = "0.10.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+uuid = { version = "1.29.3", features = ["serde"] }
+
+[dev-dependencies]
+proptest = "1.12.0"
+uuid = { version = "1.29.3", features = ["v4"] }

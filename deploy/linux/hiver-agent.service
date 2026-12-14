@@ -1,0 +1,30 @@
+[Unit]
+Description=HiveR agent
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=hiver-agent
+Group=hiver-agent
+SupplementaryGroups=docker
+EnvironmentFile=/etc/hiver/agent.env
+ExecStart=/var/lib/hiver/bin/hiver-agent
+Restart=always
+RestartSec=5
+# Exit 78 means the server revoked this node. Stay down until an admin issues a new token.
+RestartPreventExitStatus=78
+# NoNewPrivileges and RestrictSUIDSGID are NOT set: sudo (OS updates) needs setuid. The sudoers file allows three commands only.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/hiver
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

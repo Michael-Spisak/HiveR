@@ -1,0 +1,4 @@
+{% if rows.is_empty() %}<p class="muted">Nothing running.</p>{% else %}
+<table><thead><tr><th>Job</th><th>Type</th><th>Node</th><th>Attempt</th><th>Running for</th></tr></thead><tbody>
+{% for r in rows %}<tr><td class="mono">{{ r.id }}</td><td>{{ r.job_type }}</td><td>{{ r.node.as_deref().unwrap_or("-") }}</td><td>{{ r.attempt }}/{{ r.max_attempts }}</td><td>{{ r.runtime() }}</td></tr>{% endfor %}
+</tbody></table>{% endif %}

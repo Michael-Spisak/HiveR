@@ -1,0 +1,4 @@
+{% if rows.is_empty() %}<p class="muted">No jobs.</p>{% else %}
+<table><thead><tr><th>Job</th><th>App</th><th>Type</th><th>State</th><th>Attempt</th><th>Error</th><th>Age</th></tr></thead><tbody>
+{% for r in rows %}<tr><td class="mono">{{ r.id }}</td><td>{{ r.app }}</td><td>{{ r.job_type }}</td><td><span class="pill {{ r.state }}">{{ r.state }}</span></td><td>{{ r.attempt }}/{{ r.max_attempts }}</td><td class="err">{{ r.error() }}</td><td>{{ r.age() }}</td></tr>{% endfor %}
+</tbody></table>{% endif %}

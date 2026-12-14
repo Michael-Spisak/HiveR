@@ -1,0 +1,15 @@
+#!/bin/sh
+# Root helper. The agent runs this through sudo with the package names an admin approved.
+# It checks every name again, so a bug or a hostile caller on the node cannot pass an apt option or a shell word.
+set -eu
+[ "$#" -ge 1 ] && [ "$#" -le 500 ] || { echo "os-install: 1 to 500 package names" >&2; exit 2; }
+for p in "$@"; do
+  case "$p" in
+    *[!a-z0-9+.:-]* | -* | +* | .* | :* ) echo "os-install: refusing name: $p" >&2; exit 2 ;;
+  esac
+  [ "${#p}" -ge 2 ] && [ "${#p}" -le 100 ] || { echo "os-install: bad length: $p" >&2; exit 2; }
+done
+# --only-upgrade: never installs new packages by itself, never removes anything the user did not approve.
+exec /usr/bin/systemd-run --wait --pipe --collect --quiet \
+  -E DEBIAN_FRONTEND=noninteractive -E LANG=C \
+  /usr/bin/apt-get -y -o Dpkg::Options::=--force-confold install --only-upgrade -- "$@"

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HiveR: a self-hosted distributed job runner</title>
+<meta name="description" content="HiveR runs jobs from your apps on your own machines. Pull-only agents, Docker sandboxes, a Postgres queue, signed updates.">
+<link rel="stylesheet" href="/site/landing.css">
+</head>
+<body>
+<div class="wrap">
+<nav><b>HiveR</b><a href="#how">How it works</a><a href="#security">Security</a><a href="#stack">Stack</a><a href="#status">Status</a><a href="/ui">Dashboard</a></nav>
+
+<div class="hero">
+<h1>Run your apps' background work on your own machines.</h1>
+<p>HiveR is a distributed job runner written in Rust. Apps send jobs over HTTPS. Worker agents on laptops and desktops pull them, run each one in a Docker sandbox, and report back. No inbound ports on the workers.</p>
+<a class="btn primary" href="/ui">Open the dashboard</a><a class="btn" href="#how">How it works</a>
+<div class="stats">
+<div><b>4</b><span>Rust crates</span></div>
+<div><b>191</b><span>automated tests</span></div>
+<div><b>0</b><span>unsafe blocks (forbidden)</span></div>
+<div><b>OWASP</b><span>API Top 10 (2023) mapped</span></div>
+</div>
+</div>
+
+<section id="how">
+<h2>How it works</h2>
+<p class="lead">One small server owns the queue. Agents are pull-only: they make outbound HTTPS calls and never listen on a port. That keeps home machines safe behind NAT and a firewall.</p>
+<svg viewBox="0 0 900 300" role="img" aria-label="Architecture: apps send jobs through Cloudflare to the HiveR server; agents pull jobs from the server and run them in Docker.">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0 0L10 5L0 10z"/></marker></defs>
+<rect class="box" x="10" y="30" width="150" height="70" rx="10"/><text x="85" y="62" text-anchor="middle">Your apps</text><text class="sub" x="85" y="82" text-anchor="middle">Dossier, TimeKeepr, 2ndBrain</text>
+<rect class="box" x="10" y="190" width="150" height="70" rx="10"/><text x="85" y="222" text-anchor="middle">Admin</text><text class="sub" x="85" y="242" text-anchor="middle">dashboard, hiverctl</text>
+<rect class="box" x="230" y="100" width="150" height="100" rx="10"/><text x="305" y="140" text-anchor="middle">Cloudflare</text><text class="sub" x="305" y="160" text-anchor="middle">Tunnel + Access</text><text class="sub" x="305" y="176" text-anchor="middle">TLS, identity</text>
+<rect class="hot" x="450" y="80" width="190" height="140" rx="12"/><text x="545" y="115" text-anchor="middle">HiveR server</text><text class="sub" x="545" y="136" text-anchor="middle">Rust, axum</text><text class="sub" x="545" y="154" text-anchor="middle">Postgres queue</text><text class="sub" x="545" y="172" text-anchor="middle">leases, retries, DLQ</text><text class="sub" x="545" y="190" text-anchor="middle">webhooks, schedules, audit</text>
+<rect class="box" x="710" y="20" width="180" height="80" rx="10"/><text x="800" y="52" text-anchor="middle">Agent: Linux box</text><text class="sub" x="800" y="72" text-anchor="middle">Docker sandbox per job</text>
+<rect class="box" x="710" y="120" width="180" height="80" rx="10"/><text x="800" y="152" text-anchor="middle">Agent: Windows PC</text><text class="sub" x="800" y="172" text-anchor="middle">sandbox + local AI model</text>
+<rect class="box" x="710" y="220" width="180" height="60" rx="10"/><text x="800" y="256" text-anchor="middle">More agents...</text>
+<path class="arrow" d="M160 65 L225 130" marker-end="url(#a)"/><path class="arrow" d="M160 225 L225 170" marker-end="url(#a)"/><path class="arrow" d="M380 150 L445 150" marker-end="url(#a)"/>
+<path class="arrow" d="M708 60 L645 120" marker-end="url(#a)"/><path class="arrow" d="M708 160 L645 160" marker-end="url(#a)"/><path class="arrow" d="M708 250 L645 190" marker-end="url(#a)"/>
+<text class="sub" x="545" y="294" text-anchor="middle">agents pull from the server (outbound only)</text>
+</svg>
+
+<h3 class="gap">Life of a job</h3>
+<div class="flow"><span>PENDING</span><i>claim</i><span>RUNNING (lease + heartbeat)</span><i>success</i><span class="ok">DONE</span><i>&middot;</i><i>failure</i><span>RETRYING (backoff + jitter)</span><i>out of attempts</i><span class="bad">DEAD (replay or discard)</span></div>
+<p class="lead">A node claims work with <code>FOR UPDATE SKIP LOCKED</code>, so two agents never get the same job. A lease expires if the agent goes quiet and the job goes back in the queue. A late result from a lost lease is refused.</p>
+</section>
+
+<section>
+<h2>What it does</h2>
+<div class="grid">
+<div class="card"><h3>Reliable queue</h3><p>Postgres-backed. Idempotency keys, per-type retry and timeout rules, exponential backoff, dead-letter queue with replay.</p></div>
+<div class="card"><h3>Sandboxed jobs</h3><p>Every job runs in its own Docker container. Agents only make outbound calls, so no inbound ports are needed.</p></div>
+<div class="card"><h3>Signed webhooks</h3><p>At-least-once delivery from an outbox, HMAC-signed, sent by an SSRF-guarded client that pins the checked IP and never follows redirects.</p></div>
+<div class="card"><h3>Schedules</h3><p>Per-node time windows with time zones. Pause, force or drain a node. Running jobs get a grace period, then are handed back, not lost.</p></div>
+<div class="card"><h3>Local AI</h3><p>OpenAI-style chat and embeddings routed to nodes that can run the model. A memory-fit estimate decides placement; llama.cpp runs on the agent.</p></div>
+<div class="card"><h3>Safe OS updates</h3><p>Admin approves exact packages. The node drains, installs only those, and reboots only after a typed confirmation. One machine at a time, fleet-wide.</p></div>
+<div class="card"><h3>Signed agent updates</h3><p>Ed25519-signed releases. The agent checks target, hash, signature and version, and refuses downgrades. Key rotation needs the old key's signature.</p></div>
+<div class="card"><h3>Live dashboard</h3><p>Server-rendered HTML with htmx. Nodes, queues, dead jobs, schedules and OS runs. No build step, two small scripts, strict CSP.</p></div>
+<div class="card"><h3>Audit trail</h3><p>Admin and system actions are written in the same transaction as the change. The audit table is append-only.</p></div>
+</div>
+</section>
+
+<section id="security">
+<h2>Security by design</h2>
+<p class="lead">Built against the OWASP API Security Top 10 (2023). The threat model is in the repository.</p>
+<ul class="plain">
+<li><b>Two credentials per role.</b> Apps, nodes and admins each need a Cloudflare Access identity and a hashed secret (or an allow-listed email). Every failure returns the same 401.</li>
+<li><b>Object-level checks.</b> An app sees only its own jobs and blobs. A node can ack only its own commands.</li>
+<li><b>Rate and size limits</b> on every route, strict JSON bodies, no CORS, HSTS, nosniff, CSP on every response.</li>
+<li><b>Dashboard hardening.</b> Origin check plus CSRF token on every change, escaped output, no inline script.</li>
+<li><b>Least privilege on nodes.</b> The agent may run exactly three root commands through sudo. The package helper re-validates every name.</li>
+<li><b>No secrets in logs or URLs.</b> Secrets are shown once. Stored secrets are hashed or encrypted with a master key.</li>
+</ul>
+</section>
+
+<section id="stack">
+<h2>Stack</h2>
+<div class="tags"><span>Rust 2024</span><span>axum</span><span>tokio</span><span>sqlx</span><span>PostgreSQL</span><span>Askama</span><span>htmx</span><span>bollard (Docker)</span><span>llama.cpp</span><span>Ed25519</span><span>Cloudflare Tunnel + Access</span><span>systemd</span></div>
+<p class="lead gap">Four crates: <code>core</code> (shared types and pure logic), <code>server</code>, <code>agent</code> and <code>hiverctl</code>. Pure logic (schedules, retry rules, memory fit, release signing) is tested without a database. The release gate runs formatting, clippy with warnings denied, all tests against a real Postgres, <code>cargo audit</code> and <code>cargo deny</code>.</p>
+</section>
+
+<section id="status">
+<h2>Honest status</h2>
+<p class="lead">Built in nine steps, each with written acceptance tests. What is proven and what is not:</p>
+<div class="grid">
+<div class="card"><h3>Tested</h3><p>Queue, leases, retries, auth matrix, webhooks, schedules, OS update flow, signed updates, key rotation, purge jobs, dashboard. Agent end-to-end tests run real Docker containers.</p></div>
+<div class="card"><h3>Not yet run on real hardware</h3><p>Real <code>apt</code> and <code>sudo -l</code> on Ubuntu, a Windows node (Windows Update code is written, never run), a real llama.cpp model on a GPU, a live Cloudflare tunnel.</p></div>
+</div>
+</section>
+
+<footer>HiveR is a personal project. The dashboard at <a href="/ui">/ui</a> shows live system state.</footer>
+</div>
+</body>
+</html>

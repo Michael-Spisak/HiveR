@@ -1,0 +1,6 @@
+# /etc/sudoers.d/hiver-agent  (mode 0440, owned by root; check with: visudo -cf <file>)
+# The agent user may run exactly these three things as root, without a password.
+# os-install takes package names as arguments: the script validates every one (see os-install).
+hiver-agent ALL=(root) NOPASSWD: /usr/local/lib/hiver/os-update
+hiver-agent ALL=(root) NOPASSWD: /usr/local/lib/hiver/os-install *
+hiver-agent ALL=(root) NOPASSWD: /usr/bin/systemctl reboot

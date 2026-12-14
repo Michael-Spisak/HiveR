@@ -1,0 +1,108 @@
+//! hiver-server: API, scheduler, dashboard backend.
+
+use std::{sync::Arc, time::Duration};
+
+use hiver_server::{
+    app::{self, AppState},
+    auth::{Auth, jwt::AccessVerifier, limiter::RateLimiter},
+    blobs::BlobStore,
+    config::Config,
+    crypto::Crypto,
+    maintenance, queue, registry, webhook, webhook_http,
+};
+use sqlx::postgres::PgPoolOptions;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let cfg = Config::from_env()?;
+    let pool = PgPoolOptions::new()
+        .max_connections(10)
+        .connect(&cfg.database_url)
+        .await?;
+    sqlx::migrate!("../../migrations").run(&pool).await?;
+    registry::sync(&pool).await?;
+
+    let crypto = Arc::new(Crypto::new(&cfg.master_key));
+
+    // Reaper: requeue jobs whose lease expired.
+    let reaper_pool = pool.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            match queue::reap_expired(&reaper_pool, 100).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(count = n, "reaped expired leases"),
+                Err(e) => tracing::error!(error = %e, "reaper failed"),
+            }
+        }
+    });
+
+    // Webhook worker.
+    let (wpool, wcrypto) = (pool.clone(), crypto.clone());
+    tokio::spawn(async move {
+        let sender = webhook_http::HttpSender::new(wpool.clone(), wcrypto);
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            if let Err(e) = webhook::deliver_due(&wpool, &sender, 20).await {
+                tracing::error!(error = %e, "webhook worker failed");
+            }
+        }
+    });
+
+    // Upkeep: retention purge and stuck OS runs.
+    let blobs = Arc::new(BlobStore::new(cfg.blob_dir.clone(), cfg.blob_max_bytes).await?);
+    let (mpool, mblobs) = (pool.clone(), blobs.clone());
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(300));
+        loop {
+            tick.tick().await;
+            match maintenance::expire_stuck_runs(&mpool).await {
+                Ok(0) => {}
+                Ok(n) => tracing::warn!(count = n, "failed stuck OS runs"),
+                Err(e) => tracing::error!(error = %e, "stuck-run check failed"),
+            }
+            match maintenance::purge(&mpool, &mblobs).await {
+                Ok(p) if p == maintenance::Purged::default() => {}
+                Ok(p) => tracing::info!(?p, "retention purge"),
+                Err(e) => tracing::error!(error = %e, "retention purge failed"),
+            }
+        }
+    });
+
+    let state = AppState {
+        pool,
+        auth: Arc::new(Auth {
+            verifier: AccessVerifier::remote(&cfg.access_team_domain)?,
+            aud_api: cfg.aud_api.clone(),
+            aud_agent: cfg.aud_agent.clone(),
+            aud_admin: cfg.aud_admin.clone(),
+        }),
+        limiter: Arc::new(RateLimiter::default()),
+        blobs,
+        crypto,
+        lease_secs: cfg.lease_secs,
+        hub: Default::default(),
+        ui_login: cfg.ui_login,
+    };
+    if !cfg.ui_login {
+        tracing::warn!(
+            "dashboard login is OFF (HIVER_UI_AUTH=none): /ui is open to anyone who can reach this port. Requests that came through Cloudflare are still refused."
+        );
+    }
+    let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
+    tracing::info!(bind = %cfg.bind, lease_secs = cfg.lease_secs, "hiver-server listening");
+    axum::serve(listener, app::router(state))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}

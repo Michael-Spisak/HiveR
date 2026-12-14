@@ -1,0 +1,4 @@
+{% if rows.is_empty() %}<p class="muted">No OS update runs. Start one with <code>hiverctl os check</code>.</p>{% else %}
+<table><thead><tr><th>Run</th><th>Node</th><th>State</th><th>Found</th><th>Approved</th><th>Age</th><th>In state</th><th>Last log line</th></tr></thead><tbody>
+{% for r in rows %}<tr><td class="mono">{{ r.id }}</td><td>{{ r.node }}</td><td><span class="pill {{ r.state }}">{{ r.state }}</span></td><td>{{ r.packages }}</td><td>{{ r.approved }}</td><td>{{ r.age() }}</td><td>{{ r.in_state() }}</td><td class="err">{{ r.log() }}</td></tr>{% endfor %}
+</tbody></table>{% endif %}

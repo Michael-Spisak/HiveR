@@ -1,0 +1,12 @@
+/target
+*.env
+.env*
+secrets/
+*.key
+*.pem
+*.sec
+/.omc/state
+# Throwaway RSA keys for tests only; src/testing.rs needs them to compile.
+!crates/server/testdata/*.pem
+.DS_Store
+/.omc/prd.json

@@ -1,0 +1,68 @@
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    extract::DefaultBodyLimit,
+    http::{HeaderName, HeaderValue},
+    routing::get,
+};
+use sqlx::PgPool;
+use tower_http::set_header::SetResponseHeaderLayer;
+
+use crate::{
+    auth::{Auth, limiter::RateLimiter},
+    blobs::BlobStore,
+    crypto::Crypto,
+    routes,
+};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub auth: Arc<Auth>,
+    pub limiter: Arc<RateLimiter>,
+    pub blobs: Arc<BlobStore>,
+    pub crypto: Arc<Crypto>,
+    pub lease_secs: i32,
+    pub hub: crate::ai_hub::Hub,
+    /// Dashboard needs an Access login. When false it is open (the Cloudflare-header guard still applies).
+    pub ui_login: bool,
+}
+
+/// JSON bodies are capped at 1 MiB. Blob routes set their own, larger cap.
+pub const JSON_LIMIT: usize = 1024 * 1024;
+
+fn header(name: &'static str, value: &'static str) -> SetResponseHeaderLayer<HeaderValue> {
+    SetResponseHeaderLayer::overriding(
+        HeaderName::from_static(name),
+        HeaderValue::from_static(value),
+    )
+}
+
+pub fn router(state: AppState) -> Router {
+    let blob_limit = usize::try_from(state.blobs.max_bytes).unwrap_or(usize::MAX);
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .nest("/v1", routes::app::routes(blob_limit))
+        .nest("/v1/ai", routes::ai::routes())
+        .nest("/v1/agent", routes::agent::routes(blob_limit))
+        .nest("/v1/admin", routes::admin::routes())
+        .merge(crate::landing::routes())
+        .nest("/ui", crate::ui::routes())
+        .route("/ui/", get(crate::ui::page).layer(crate::ui::csp_layer()))
+        .layer(DefaultBodyLimit::max(JSON_LIMIT))
+        // Security headers on every response (OWASP API8). No CORS layer: browsers get no cross-origin access.
+        .layer(header(
+            "strict-transport-security",
+            "max-age=31536000; includeSubDomains",
+        ))
+        .layer(header("x-content-type-options", "nosniff"))
+        .layer(header("referrer-policy", "no-referrer"))
+        .layer(header("cache-control", "no-store"))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            HeaderName::from_static("content-security-policy"),
+            HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+        ))
+        .layer(header("x-frame-options", "DENY"))
+        .with_state(state)
+}
