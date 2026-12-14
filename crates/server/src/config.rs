@@ -21,6 +21,7 @@ pub struct Config {
     /// The dashboard needs an SSO login unless `HIVER_UI_AUTH=none` (local look only).
     pub ui_login: bool,
     pub node_bundle: Option<PathBuf>,
+    pub web_dir: Option<PathBuf>,
 }
 
 /// Read `NAME`, or the file named by `NAME_FILE`. Refuses group/other-readable secret files.
@@ -123,6 +124,10 @@ impl Config {
                 .unwrap_or(256 * 1024 * 1024),
             ui_login,
             node_bundle: std::env::var_os("HIVER_NODE_BUNDLE").map(PathBuf::from),
+            web_dir: Some(
+                std::env::var_os("HIVER_WEB_DIR")
+                    .map_or_else(|| "/usr/local/share/hiver/web".into(), PathBuf::from),
+            ),
         })
     }
 }

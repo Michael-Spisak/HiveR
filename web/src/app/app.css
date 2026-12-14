@@ -1,0 +1,122 @@
+:host {
+  display: block;
+  min-block-size: 100dvh;
+}
+.skip {
+  position: absolute;
+  inset-inline-start: var(--sp-2);
+  inset-block-start: -100px;
+  background: var(--surface-1);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-md);
+  z-index: 30;
+}
+.skip:focus {
+  inset-block-start: var(--sp-2);
+}
+.top {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  min-block-size: var(--top);
+  padding-inline: var(--sp-5);
+  background: var(--bg);
+  border-block-end: 1px solid var(--border);
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-block-size: var(--tap);
+  font-weight: 600;
+  color: var(--text);
+  text-decoration: none;
+}
+.brand app-icon {
+  color: var(--accent);
+}
+.nav {
+  flex: 1;
+  min-inline-size: 0;
+}
+.nav a {
+  block-size: var(--top);
+}
+.tools {
+  margin-inline-start: auto;
+  display: flex;
+  gap: var(--sp-1);
+  align-items: center;
+}
+.lang {
+  inline-size: 44px;
+  padding-inline: 0;
+}
+.toasts {
+  position: fixed;
+  inset-inline-start: var(--sp-4);
+  inset-block-end: var(--sp-4);
+  display: grid;
+  gap: var(--sp-2);
+  z-index: 20;
+}
+.toast {
+  display: flex;
+  gap: var(--sp-2);
+  align-items: center;
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-2);
+  animation: slide-in var(--t-medium) var(--ease-enter);
+}
+.toast.err {
+  color: var(--danger);
+}
+.dialog {
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  padding: var(--sp-5);
+  background: var(--surface-1);
+  color: var(--text);
+  inline-size: min(440px, calc(100vw - var(--sp-5)));
+  box-shadow: var(--shadow-2);
+}
+.dialog::backdrop {
+  background: var(--scrim);
+}
+.end {
+  justify-content: flex-end;
+}
+@keyframes slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+/* Seven tabs do not fit beside the brand on small screens: they get their own row, icons only. */
+@media (max-width: 900px) {
+  .top {
+    flex-wrap: wrap;
+    column-gap: var(--sp-2);
+    padding-inline: var(--sp-2);
+  }
+  .nav {
+    order: 1;
+    flex-basis: 100%;
+    justify-content: space-between;
+  }
+  .nav a {
+    block-size: var(--tap);
+    min-inline-size: var(--tap);
+    justify-content: center;
+    padding-inline: var(--sp-2);
+  }
+  .label-wide {
+    display: none;
+  }
+}

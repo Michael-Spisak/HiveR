@@ -2,6 +2,7 @@ pub mod admin;
 pub mod admin_ai;
 pub mod admin_os;
 pub mod admin_sched;
+pub mod admin_ui;
 pub mod agent;
 pub mod agent_cmd;
 pub mod ai;

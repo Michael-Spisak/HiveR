@@ -49,6 +49,7 @@ pub fn routes() -> Router<AppState> {
         .merge(super::admin_ai::routes())
         .merge(super::admin_sched::routes())
         .merge(super::admin_os::routes())
+        .merge(super::admin_ui::routes())
 }
 
 pub(super) fn db(e: sqlx::Error) -> ApiError {
@@ -194,7 +195,8 @@ async fn patch_app(
     if let Some(t) = &p.allowed_job_types {
         check_types(t)?;
     }
-    if let Some(u) = &p.webhook_url {
+    // An empty address removes the webhook.
+    if let Some(u) = p.webhook_url.as_ref().filter(|u| !u.is_empty()) {
         ssrf::parse_url(u).map_err(|e| {
             ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -205,7 +207,7 @@ async fn patch_app(
     }
     let mut tx = st.pool.begin().await.map_err(db)?;
     let row: Option<AppRow> = sqlx::query_as(concat!(
-        "UPDATE apps SET allowed_job_types = COALESCE($2, allowed_job_types), webhook_url = COALESCE($3, webhook_url), \
+        "UPDATE apps SET allowed_job_types = COALESCE($2, allowed_job_types), webhook_url = CASE WHEN $3::text IS NULL THEN webhook_url ELSE NULLIF($3, '') END, \
            max_queued = COALESCE($4, max_queued), max_jobs_per_day = COALESCE($5, max_jobs_per_day), \
            max_attempts_cap = COALESCE($6, max_attempts_cap), rate_per_sec = COALESCE($7, rate_per_sec), \
            enabled = COALESCE($8, enabled), ai_enabled = COALESCE($9, ai_enabled), updated_at = now() WHERE id = $1 RETURNING ",

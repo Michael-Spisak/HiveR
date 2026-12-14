@@ -243,6 +243,8 @@ impl FromRequestParts<AppState> for NodeAuth {
 #[derive(Debug, Clone)]
 pub struct AdminIdentity {
     pub email: String,
+    /// What a browser must send as `x-csrf-token`. Empty for service tokens.
+    pub csrf: String,
 }
 
 /// A login session found through the cookie.
@@ -284,6 +286,11 @@ pub fn check_csrf(h: &HeaderMap, origin_ok: bool, expected: &str) -> Result<(), 
 
 pub struct AdminAuth(pub AdminIdentity);
 
+fn is_local(host: &str) -> bool {
+    let name = host.rsplit_once(':').map_or(host, |(n, _)| n);
+    matches!(name, "127.0.0.1" | "localhost")
+}
+
 impl FromRequestParts<AppState> for AdminAuth {
     type Rejection = ApiError;
 
@@ -294,16 +301,29 @@ impl FromRequestParts<AppState> for AdminAuth {
             if !s.has(SCOPE_ADMIN) {
                 return Err(forbidden("missing_scope"));
             }
-            return Ok(AdminAuth(AdminIdentity { email: s.client_id }));
+            return Ok(AdminAuth(AdminIdentity {
+                email: s.client_id,
+                csrf: String::new(),
+            }));
         }
-        let s = session(parts, st).await?;
+        let get = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok());
+        let (email, csrf, origin_ok) = if st.ui_login {
+            let s = session(parts, st).await?;
+            let origin_ok = get("origin") == Some(st.auth.public_url.as_str());
+            (s.email, s.csrf, origin_ok)
+        } else {
+            let host = get("host").filter(|h| is_local(h));
+            // Behind a tunnel, or reached under a name (DNS rebinding): not local.
+            let proxied = get("cf-ray").is_some() || get("cf-connecting-ip").is_some();
+            let host = host
+                .filter(|_| !proxied)
+                .ok_or_else(ApiError::unauthorized)?;
+            let origin_ok = get("origin") == Some(format!("http://{host}").as_str());
+            ("local".into(), st.crypto.csrf_token("local"), origin_ok)
+        };
         if !matches!(parts.method, Method::GET | Method::HEAD) {
-            let origin_ok = parts
-                .headers
-                .get("origin")
-                .is_some_and(|o| o.as_bytes() == st.auth.public_url.as_bytes());
-            check_csrf(&parts.headers, origin_ok, &s.csrf)?;
+            check_csrf(&parts.headers, origin_ok, &csrf)?;
         }
-        Ok(AdminAuth(AdminIdentity { email: s.email }))
+        Ok(AdminAuth(AdminIdentity { email, csrf }))
     }
 }

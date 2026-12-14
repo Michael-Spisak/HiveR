@@ -4,7 +4,7 @@
 
 Needs outbound HTTPS only. No inbound ports.
 
-1. On the server: `hiver-node-add <name>`. It prints the node token once.
+1. On the server: `hiver-node-add <name>`, or **Add node** on the dashboard's Nodes page. Either prints the node token once.
 2. On the machine:
    ```
    curl -fsSLo hiver-install.sh https://<server>/install.sh && sudo bash hiver-install.sh

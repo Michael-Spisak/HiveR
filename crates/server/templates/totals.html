@@ -1,9 +1,0 @@
-<div class="cards">
-<div class="card"><b>{{ t.pending }}</b>pending</div>
-<div class="card"><b>{{ t.running }}</b>running</div>
-<div class="card"><b>{{ t.retrying }}</b>retrying</div>
-<div class="card"><b>{{ t.done }}</b>done (all time)</div>
-<div class="card {% if t.dead > 0 %}bad{% endif %}"><b>{{ t.dead }}</b>dead</div>
-<div class="card"><b>{{ t.canceled }}</b>canceled</div>
-</div>
-<p class="muted">Today: {{ t.today_created }} created, {{ t.today_done }} done, {{ t.today_failed }} failed attempts, {{ t.today_dead }} dead.</p>

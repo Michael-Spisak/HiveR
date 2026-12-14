@@ -1,4 +1,0 @@
-{% if rows.is_empty() %}<p class="muted">No nodes.</p>{% else %}
-<table><thead><tr><th>Node</th><th>Mode</th><th>Now</th><th></th><th>Windows</th><th>Zone</th></tr></thead><tbody>
-{% for r in rows %}<tr><td>{{ r.name }}</td><td>{{ r.mode }}</td><td><span class="pill {{ r.state }}">{{ r.state }}</span></td><td>{{ r.note }}</td><td>{{ r.windows }}</td><td>{{ r.tz }}</td></tr>{% endfor %}
-</tbody></table>{% endif %}

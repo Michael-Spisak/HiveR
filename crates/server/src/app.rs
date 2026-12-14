@@ -25,10 +25,12 @@ pub struct AppState {
     pub crypto: Arc<Crypto>,
     pub lease_secs: i32,
     pub hub: crate::ai_hub::Hub,
-    /// Dashboard needs an SSO login. When false it is open (the Cloudflare-header guard still applies).
+    /// Dashboard needs an SSO login. `false` is for a local look only.
     pub ui_login: bool,
     /// Archive a new node downloads. `None`: the installer cannot be used.
     pub node_bundle: Option<std::path::PathBuf>,
+    /// The built web app. `None`: only the API is served.
+    pub web_dir: Option<std::path::PathBuf>,
 }
 
 /// JSON bodies are capped at 1 MiB. Blob routes set their own, larger cap.
@@ -56,10 +58,8 @@ pub fn router(state: AppState) -> Router {
         .nest("/v1/ai", routes::ai::routes())
         .nest("/v1/agent", routes::agent::routes(blob_limit))
         .nest("/v1/admin", routes::admin::routes())
-        .merge(crate::landing::routes())
         .merge(routes::session::routes())
-        .nest("/ui", crate::ui::routes())
-        .route("/ui/", get(crate::ui::page).layer(crate::ui::csp_layer()))
+        .fallback(crate::web::serve)
         .layer(DefaultBodyLimit::max(JSON_LIMIT))
         // Security headers on every response (OWASP API8). No CORS layer: browsers get no cross-origin access.
         .layer(header(
@@ -68,7 +68,10 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(header("x-content-type-options", "nosniff"))
         .layer(header("referrer-policy", "no-referrer"))
-        .layer(header("cache-control", "no-store"))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            HeaderName::from_static("cache-control"),
+            HeaderValue::from_static("no-store"),
+        ))
         .layer(SetResponseHeaderLayer::if_not_present(
             HeaderName::from_static("content-security-policy"),
             HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
