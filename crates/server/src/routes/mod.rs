@@ -6,6 +6,7 @@ pub mod agent;
 pub mod agent_cmd;
 pub mod ai;
 pub mod app;
+pub mod session;
 pub mod ws;
 
 use axum::http::HeaderMap;

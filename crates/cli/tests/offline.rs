@@ -161,7 +161,7 @@ fn online_commands_need_a_url_and_args_are_checked() {
     let (ok, _, err) = ctl(&["os", "list"]);
     assert!(!ok);
     assert!(
-        err.contains("HIVER_URL") || err.contains("--url") || err.contains("cloudflared"),
+        err.contains("HIVER_URL") || err.contains("--url") || err.contains("HIVERCTL_CLIENT_ID"),
         "{err}"
     );
     let (ok, _, err) = ctl(&["os", "reboot", "some-run"]);

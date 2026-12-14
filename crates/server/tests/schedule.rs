@@ -5,7 +5,7 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
 };
-use hiver_core::keys::{self, KeyKind};
+use hiver_core::keys;
 use hiver_server::{
     app,
     queue::{NewJob, create_job},
@@ -24,26 +24,26 @@ struct Ctx {
     router: Router,
     node_id: Uuid,
     app_id: Uuid,
-    node_jwt: String,
     node_key: String,
 }
 
 async fn setup(pool: PgPool) -> Ctx {
     let state = t::state(pool.clone()).await;
-    let app_id: Uuid = sqlx::query_scalar("INSERT INTO apps (name, access_client_id, allowed_job_types) VALUES ('app-a','app-a.access','{echo}') RETURNING id").fetch_one(&pool).await.unwrap();
-    let nk = keys::generate(KeyKind::Node);
-    let node_id: Uuid = sqlx::query_scalar("INSERT INTO nodes (name, access_client_id, token_prefix, token_hash) VALUES ('node-1','node-1.access',$1,$2) RETURNING id").bind(&nk.prefix).bind(&nk.hash).fetch_one(&pool).await.unwrap();
-    sqlx::query("INSERT INTO admin_users (email) VALUES ($1)")
-        .bind(ADMIN)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let app_id: Uuid = sqlx::query_scalar("INSERT INTO apps (name, sso_client_id, allowed_job_types) VALUES ('app-a','app-a.access','{echo}') RETURNING id").fetch_one(&pool).await.unwrap();
+    let nk = keys::generate();
+    let node_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO nodes (name, token_prefix, token_hash) VALUES ('node-1',$1,$2) RETURNING id",
+    )
+    .bind(&nk.prefix)
+    .bind(&nk.hash)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let c = Ctx {
         router: app::router(state),
         pool,
         node_id,
         app_id,
-        node_jwt: t::service_jwt(t::AUD_AGENT, "node-1.access"),
         node_key: nk.display,
     };
     let (s, _) = node(&c, "/v1/agent/register", json!({"agent_version":"t","os":"linux","arch":"x86_64","cpu_cores":2,"job_types":["echo"]})).await;
@@ -81,10 +81,7 @@ async fn node(c: &Ctx, uri: &str, body: Value) -> (StatusCode, Value) {
         c,
         Method::POST,
         uri,
-        &[
-            ("cf-access-jwt-assertion", c.node_jwt.clone()),
-            ("authorization", format!("Bearer {}", c.node_key)),
-        ],
+        &[("authorization", format!("Bearer {}", c.node_key))],
         body,
     )
     .await
@@ -95,7 +92,7 @@ async fn admin(c: &Ctx, m: Method, uri: &str, body: Value) -> (StatusCode, Value
         c,
         m,
         uri,
-        &[("cf-access-jwt-assertion", t::user_jwt(t::AUD_ADMIN, ADMIN))],
+        &[("authorization", format!("Bearer {}", t::admin_token(ADMIN)))],
         body,
     )
     .await
@@ -313,13 +310,13 @@ async fn admin_input_is_validated_and_audited(pool: PgPool) {
         Method::PUT,
         &u,
         &[(
-            "cf-access-jwt-assertion",
-            t::service_jwt(t::AUD_API, "app-a.access"),
+            "authorization",
+            format!("Bearer {}", t::app_token("app-a.access")),
         )],
         all_week_utc(),
     )
     .await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(s, StatusCode::FORBIDDEN);
 }
 
 #[sqlx::test(migrations = "../../migrations")]

@@ -1,7 +1,7 @@
-//! Dashboard: server-rendered HTML with htmx. Admin role only (Access JWT + allow-list).
+//! Dashboard: server-rendered HTML with htmx. Admin role only (SSO login).
 //!
 //! Reads are GET fragments. State changes are POSTs that need two more checks on top of auth:
-//! an `Origin` that matches `Host`, and an `X-CSRF-Token` header (HMAC of the admin's email).
+//! our own `Origin`, and the session's `X-CSRF-Token` header.
 //! Page script is limited to two same-origin files by CSP. Every dynamic value is HTML-escaped by Askama.
 
 pub mod stats;
@@ -14,7 +14,7 @@ use axum::{
     extract::{FromRequestParts, Path, Query, State},
     http::{HeaderValue, StatusCode, header, request::Parts},
     response::{
-        Html, IntoResponse, Response, Sse,
+        Html, IntoResponse, Redirect, Response, Sse,
         sse::{Event, KeepAlive},
     },
     routing::{get, post},
@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::{
     app::AppState,
-    auth::{AdminAuth, AdminIdentity},
+    auth::{self, AdminIdentity},
     error::ApiError,
     queue::{self, QueueError},
 };
@@ -82,29 +82,35 @@ async fn asset(body: &'static [u8], ctype: &'static str) -> Response {
 
 // ------------------------------------------------------------------ who may use the dashboard
 
-/// The dashboard user. With login on: an admin with a valid Access token. With login off: everyone,
-/// as "local" — except requests that came through Cloudflare, which still get the same 401. That keeps
-/// a tunnel pointed at this port from exposing the dashboard by mistake.
-pub struct UiAdmin(pub AdminIdentity);
+/// The dashboard user. With login on: an SSO session. With login off: everyone, as "local" —
+/// except requests that came through Cloudflare, which still get the same 401. That keeps a tunnel
+/// pointed at this port from exposing the dashboard by mistake.
+pub struct UiAdmin {
+    pub email: String,
+    pub csrf: String,
+}
 
 impl FromRequestParts<AppState> for UiAdmin {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, ApiError> {
         if st.ui_login {
-            return AdminAuth::from_request_parts(parts, st)
-                .await
-                .map(|AdminAuth(a)| UiAdmin(a));
+            let s = auth::session(parts, st).await?;
+            return Ok(UiAdmin {
+                email: s.email,
+                csrf: s.csrf,
+            });
         }
-        let via_cloudflare = ["cf-ray", "cf-connecting-ip", "cf-access-jwt-assertion"]
+        let via_cloudflare = ["cf-ray", "cf-connecting-ip"]
             .iter()
             .any(|h| parts.headers.contains_key(*h));
         if via_cloudflare {
             return Err(ApiError::unauthorized());
         }
-        Ok(UiAdmin(AdminIdentity {
+        Ok(UiAdmin {
             email: "local".into(),
-        }))
+            csrf: st.crypto.csrf_token("local"),
+        })
     }
 }
 
@@ -125,20 +131,17 @@ impl FromRequestParts<AppState> for CsrfAdmin {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, ApiError> {
-        let UiAdmin(admin) = UiAdmin::from_request_parts(parts, st).await?;
+        let admin = UiAdmin::from_request_parts(parts, st).await?;
         let h = &parts.headers;
         let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
-        let origin_ok = matches!((get("origin"), get("host")), (Some(o), Some(host)) if origin_matches(o, host));
-        let token_ok = get("x-csrf-token").is_some_and(|t| st.crypto.csrf_ok(&admin.email, t));
-        if !(origin_ok && token_ok) {
-            tracing::warn!(origin_ok, token_ok, admin = %admin.email, "csrf check failed");
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "csrf",
-                "request rejected",
-            ));
-        }
-        Ok(CsrfAdmin(admin))
+        // With login off there is no configured address to trust, so compare with `Host`.
+        let origin_ok = if st.ui_login {
+            get("origin") == Some(st.auth.public_url.as_str())
+        } else {
+            matches!((get("origin"), get("host")), (Some(o), Some(host)) if origin_matches(o, host))
+        };
+        auth::check_csrf(h, origin_ok, &admin.csrf)?;
+        Ok(CsrfAdmin(AdminIdentity { email: admin.email }))
     }
 }
 
@@ -165,6 +168,7 @@ struct Page<'a> {
     csrf: String,
     email: &'a str,
     states: [&'static str; 6],
+    signed_in: bool,
 }
 #[derive(Template)]
 #[template(path = "health.html")]
@@ -215,13 +219,22 @@ struct DlqT {
 
 pub async fn page(
     State(st): State<AppState>,
-    UiAdmin(a): UiAdmin,
-) -> Result<Html<String>, ApiError> {
-    render(&Page {
-        csrf: st.crypto.csrf_token(&a.email),
+    admin: Result<UiAdmin, ApiError>,
+) -> Result<Response, ApiError> {
+    let a = match admin {
+        Ok(a) => a,
+        Err(e) if st.ui_login && e.status == StatusCode::UNAUTHORIZED => {
+            return Ok(Redirect::to("/auth/login").into_response());
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(render(&Page {
+        csrf: a.csrf,
         email: &a.email,
         states: stats::STATES,
-    })
+        signed_in: st.ui_login,
+    })?
+    .into_response())
 }
 
 #[derive(Deserialize)]
@@ -232,7 +245,7 @@ struct PanelQuery {
 
 async fn panel(
     State(st): State<AppState>,
-    UiAdmin(_): UiAdmin,
+    _: UiAdmin,
     Path(name): Path<String>,
     Query(q): Query<PanelQuery>,
 ) -> Result<Html<String>, ApiError> {
@@ -280,9 +293,7 @@ async fn panel(
 }
 
 /// A tick every 3 s. Panels refetch themselves. The stream carries no data.
-async fn events(
-    UiAdmin(_): UiAdmin,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+async fn events(_: UiAdmin) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
     let ticks = IntervalStream::new(tokio::time::interval(Duration::from_secs(3)))
         .map(|_| Ok(Event::default().data("tick")));
     Sse::new(ticks).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))

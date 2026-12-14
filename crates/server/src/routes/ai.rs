@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::{
     ai_hub::{Piece, StartError, Ticket},
     app::AppState,
-    auth::AppAuth,
+    auth::{AiAuth, AppIdentity},
     error::ApiError,
     extract::ApiJson,
 };
@@ -52,13 +52,13 @@ async fn kind_of(st: &AppState, model: &str) -> Result<String, ApiError> {
 
 async fn start(
     st: &AppState,
-    app: &AppAuth,
+    app: &AppIdentity,
     model: &str,
     path: &'static str,
     body: Value,
     stream: bool,
 ) -> Result<Ticket, ApiError> {
-    if !app.0.ai_enabled {
+    if !app.ai_enabled {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "ai_disabled",
@@ -69,7 +69,7 @@ async fn start(
         .await
         .map_err(|e| ApiError::from(crate::queue::QueueError::from(e)))?;
     st.hub
-        .start(app.0.app_id, APP_CAP, model, &open, |req_id| {
+        .start(app.app_id, APP_CAP, model, &open, |req_id| {
             ServerFrame::AiRequest {
                 req_id,
                 path: path.into(),
@@ -116,7 +116,7 @@ fn node_err(code: &str) -> ApiError {
 
 async fn chat(
     State(st): State<AppState>,
-    app: AppAuth,
+    AiAuth(app): AiAuth,
     ApiJson(req): ApiJson<ChatRequest>,
 ) -> Result<Response, ApiError> {
     req.validate().map_err(ApiError::bad_request)?;
@@ -134,7 +134,7 @@ async fn chat(
 
 async fn embed(
     State(st): State<AppState>,
-    app: AppAuth,
+    AiAuth(app): AiAuth,
     ApiJson(req): ApiJson<EmbedRequest>,
 ) -> Result<Response, ApiError> {
     req.validate().map_err(ApiError::bad_request)?;

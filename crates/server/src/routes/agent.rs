@@ -1,4 +1,4 @@
-//! Routes for role `worker`. Every route needs a node identity (Access JWT + node token).
+//! Routes for role `worker`. Every route needs a node identity (its node token).
 
 use std::time::{Duration, Instant};
 

@@ -1,19 +1,18 @@
 # HiveR: system and API guide
 
-For developers who connect an existing app to HiveR. Written from the code on 2026-12-14.
+For developers who connect an existing app to HiveR. Written from the code on 2026-12-14 (SSO auth).
 
 ## Status: read this first
 
 - HiveR is **not deployed**. There is no server URL yet. This guide uses `https://hiver.example.com`.
 - There is **one job type: `echo`**, a test handler. Real work needs a new job type (see "Add a job type").
 - AI chat and embeddings work only after an admin registers a model and places it on a node.
-- Nothing inserts the first admin. Add it in SQL: `INSERT INTO admin_users (email) VALUES ('you@example.com');` (lower case).
 - There is no server install script or tunnel config yet. Only the Linux agent has one (`node-setup.md`).
 
 ## The system
 
 ```
- Your app ──HTTPS──► Cloudflare Access ──tunnel──► hiver-server ──► PostgreSQL + blob folder
+ Your app ──HTTPS──► Cloudflare ──────tunnel──────► hiver-server ──► PostgreSQL + blob folder
                                                       ▲
                                         agents pull ──┘  (outbound only, run jobs in Docker)
 ```
@@ -25,28 +24,32 @@ For developers who connect an existing app to HiveR. Written from the code on 20
 
 ## Get access
 
-An admin does this once per app (`hiverctl`, with `HIVER_URL` and `HIVERCTL_ACCESS_TOKEN` set):
+Apps sign in as themselves with a short-lived token from the SSO. There is no HiveR API key.
+
+1. **In the SSO admin area** add an app and tick **Service client**: allowed audience `hiver`; allowed scopes `hiver:jobs` and, if the app uses AI, `hiver:ai`. Use a separate app from your sign-in app. Keep the client id and secret in your app's secret store.
+2. **In HiveR** register that client id (admin, once):
 
 ```
-# 1. In Cloudflare Zero Trust: create a service token and allow it on the API Access application.
-hiverctl app create my-app --access-client-id <client id> --job-type echo
-hiverctl app new-key <app id>                     # hvr_app_..., shown once
+hiverctl app create my-app --sso-client-id <client id> --job-type echo
 hiverctl app webhook <app id> https://...         # optional
 hiverctl app new-webhook-secret <app id>          # required if a webhook URL is set
 hiverctl app ai <app id> on                       # only for /v1/ai/*
 ```
 
-The app keeps three secrets: the Access client id, the Access client secret, and the API key.
+3. **In your app** fetch a token and send it on every request:
 
-Every request sends all three:
-
-```
-CF-Access-Client-Id: <client id>
-CF-Access-Client-Secret: <client secret>
-Authorization: Bearer hvr_app_...
+```sh
+curl -u "$CLIENT_ID:$CLIENT_SECRET" https://auth.michael-spisak.com/oidc/token \
+  -d grant_type=client_credentials -d audience=hiver -d scope="hiver:jobs hiver:ai"
 ```
 
-Call HiveR from your **backend only**. There is no CORS, and the keys must never reach a browser.
+```
+Authorization: Bearer <access_token>
+```
+
+The token lives 5 minutes. Cache it until 60 seconds before it expires; do not fetch one per request (the SSO allows 60 per 15 minutes). On `401`, fetch a new one and retry once.
+
+Call HiveR from your **backend only**. There is no CORS, and the secret must never reach a browser.
 
 ## Conventions
 
@@ -61,7 +64,8 @@ Call HiveR from your **backend only**. There is no CORS, and the keys must never
 
 | Status | `code` | Meaning |
 |---|---|---|
-| 401 | `unauthorized` | Any credential is missing or wrong |
+| 401 | `unauthorized` | Token missing, expired, wrong, or the app is unknown or disabled |
+| 403 | `missing_scope` | The token lacks `hiver:jobs` or `hiver:ai` |
 | 403 | `job_type_not_allowed`, `ai_disabled`, `app_unavailable` | Not allowed for this app |
 | 404 | `not_found` | Unknown, or owned by another app |
 | 409 | `idempotency_conflict` | Same key, different request |
@@ -203,12 +207,13 @@ Nodes can be off by schedule, so every AI feature must cope with that.
 ## Example
 
 ```sh
-AUTH=(-H "CF-Access-Client-Id: $CF_ID" -H "CF-Access-Client-Secret: $CF_SECRET" -H "Authorization: Bearer $HIVER_KEY")
+TOKEN=$(curl -s -u "$CLIENT_ID:$CLIENT_SECRET" https://auth.michael-spisak.com/oidc/token \
+  -d grant_type=client_credentials -d audience=hiver -d scope=hiver:jobs | jq -r .access_token)
 
-curl "${AUTH[@]}" -H "Content-Type: application/json" -H "Idempotency-Key: demo-1" \
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -H "Idempotency-Key: demo-1" \
   -d '{"job_type":"echo","params":{"hello":"world"}}' https://hiver.example.com/v1/jobs
 
-curl "${AUTH[@]}" https://hiver.example.com/v1/jobs/<id>
+curl -H "Authorization: Bearer $TOKEN" https://hiver.example.com/v1/jobs/<id>
 ```
 
 ## Add a job type
@@ -236,4 +241,4 @@ The sandbox has **no network**, so a job cannot call other services.
 ## Not for apps
 
 `/v1/agent/*` is the agent protocol. `/v1/admin/*` is for admins (`hiverctl`).
-`/healthz` answers `ok`; whether it is reachable from outside depends on the Access setup.
+`/healthz` answers `ok`, without sign-in.

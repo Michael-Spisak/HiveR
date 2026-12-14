@@ -8,15 +8,17 @@ pub struct Config {
     pub database_url: String,
     pub bind: SocketAddr,
     pub lease_secs: i32,
-    /// `<team>.cloudflareaccess.com`
-    pub access_team_domain: String,
-    pub aud_api: String,
-    pub aud_agent: String,
-    pub aud_admin: String,
+    /// SSO base URL, without a trailing slash.
+    pub sso_issuer: String,
+    /// Our SSO client id, and the audience apps ask for.
+    pub sso_client_id: String,
+    pub sso_client_secret: String,
+    /// Where browsers reach HiveR, without a trailing slash.
+    pub public_url: String,
     pub master_key: [u8; 32],
     pub blob_dir: PathBuf,
     pub blob_max_bytes: u64,
-    /// `HIVER_UI_AUTH=access` turns the Cloudflare Access login on for the dashboard. Default: off.
+    /// The dashboard needs an SSO login unless `HIVER_UI_AUTH=none` (local look only).
     pub ui_login: bool,
 }
 
@@ -52,6 +54,18 @@ pub fn check_file_mode(_: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// An https URL (plain http for loopback), without a trailing slash.
+pub fn base_url(name: &str, url: &str) -> Result<String, String> {
+    let url = url.trim_end_matches('/');
+    let ok = url.starts_with("https://")
+        || url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://localhost");
+    if !ok {
+        return Err(format!("{name} must be https"));
+    }
+    Ok(url.to_owned())
+}
+
 pub fn parse_master_key(hex_key: &str) -> Result<[u8; 32], String> {
     let bytes = hex::decode(hex_key.trim()).map_err(|_| "master key must be hex".to_string())?;
     bytes
@@ -71,12 +85,16 @@ impl Config {
                 "HIVER_BIND must be a loopback address (cloudflared connects locally)".into(),
             );
         }
-        let team = get("HIVER_ACCESS_TEAM_DOMAIN")?;
-        if !team.ends_with(".cloudflareaccess.com") || team.contains('/') {
-            return Err(
-                "HIVER_ACCESS_TEAM_DOMAIN must look like <team>.cloudflareaccess.com".into(),
-            );
-        }
+        let ui_login = match std::env::var("HIVER_UI_AUTH").as_deref() {
+            Ok("sso") | Err(_) => true,
+            Ok("none") => false,
+            Ok(_) => return Err("HIVER_UI_AUTH must be `sso` or `none`".into()),
+        };
+        let sso_issuer = base_url(
+            "HIVER_SSO_ISSUER",
+            &std::env::var("HIVER_SSO_ISSUER")
+                .unwrap_or_else(|_| "https://auth.michael-spisak.com".into()),
+        )?;
         Ok(Self {
             database_url: secret("DATABASE_URL")?,
             bind,
@@ -86,10 +104,14 @@ impl Config {
                 .transpose()
                 .map_err(|_| "HIVER_LEASE_SECS")?
                 .unwrap_or(60),
-            access_team_domain: team,
-            aud_api: get("HIVER_AUD_API")?,
-            aud_agent: get("HIVER_AUD_AGENT")?,
-            aud_admin: get("HIVER_AUD_ADMIN")?,
+            sso_issuer,
+            sso_client_id: std::env::var("HIVER_SSO_CLIENT_ID").unwrap_or_else(|_| "hiver".into()),
+            sso_client_secret: if ui_login {
+                secret("HIVER_SSO_CLIENT_SECRET")?
+            } else {
+                String::new()
+            },
+            public_url: base_url("HIVER_PUBLIC_URL", &get("HIVER_PUBLIC_URL")?)?,
             master_key: parse_master_key(&secret("HIVER_MASTER_KEY")?)?,
             blob_dir: PathBuf::from(get("HIVER_BLOB_DIR")?),
             blob_max_bytes: std::env::var("HIVER_BLOB_MAX_BYTES")
@@ -98,11 +120,7 @@ impl Config {
                 .transpose()
                 .map_err(|_| "HIVER_BLOB_MAX_BYTES")?
                 .unwrap_or(256 * 1024 * 1024),
-            ui_login: match std::env::var("HIVER_UI_AUTH").as_deref() {
-                Ok("access") => true,
-                Ok("none") | Err(_) => false,
-                Ok(_) => return Err("HIVER_UI_AUTH must be `access` or `none`".into()),
-            },
+            ui_login,
         })
     }
 }
@@ -110,6 +128,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_urls() {
+        assert_eq!(
+            base_url("X", "https://a.example/").unwrap(),
+            "https://a.example"
+        );
+        assert!(base_url("X", "http://127.0.0.1:8099").is_ok());
+        assert!(base_url("X", "http://a.example").is_err());
+    }
 
     #[test]
     fn master_key_parsing() {

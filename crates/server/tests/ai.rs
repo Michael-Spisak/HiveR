@@ -6,7 +6,7 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use futures_util::{SinkExt, StreamExt};
-use hiver_core::keys::{self, KeyKind};
+use hiver_core::keys;
 use hiver_server::{app, testing as t};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -24,9 +24,7 @@ struct Ctx {
     pool: PgPool,
     router: Router,
     base: String,
-    app_jwt: String,
-    app_key: String,
-    node_jwt: String,
+    app_token: String,
     node_key: String,
     node_id: Uuid,
 }
@@ -39,29 +37,14 @@ async fn setup(pool: PgPool) -> Ctx {
     let r2 = router.clone();
     tokio::spawn(async move { axum::serve(l, r2).await.unwrap() });
 
-    let ak = keys::generate(KeyKind::App);
-    let app_id: Uuid = sqlx::query_scalar("INSERT INTO apps (name, access_client_id, allowed_job_types, ai_enabled) VALUES ('app-a','app-a.access','{echo}', true) RETURNING id").fetch_one(&pool).await.unwrap();
-    sqlx::query("INSERT INTO app_keys (app_id, prefix, key_hash) VALUES ($1,$2,$3)")
-        .bind(app_id)
-        .bind(&ak.prefix)
-        .bind(&ak.hash)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let nk = keys::generate(KeyKind::Node);
-    let node_id: Uuid = sqlx::query_scalar("INSERT INTO nodes (name, access_client_id, token_prefix, token_hash, ram_free_mb, disk_free_mb) VALUES ('node-1','node-1.access',$1,$2, 9000, 80000) RETURNING id").bind(&nk.prefix).bind(&nk.hash).fetch_one(&pool).await.unwrap();
-    sqlx::query("INSERT INTO admin_users (email) VALUES ($1)")
-        .bind(ADMIN)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let _: Uuid = sqlx::query_scalar("INSERT INTO apps (name, sso_client_id, allowed_job_types, ai_enabled) VALUES ('app-a','app-a.access','{echo}', true) RETURNING id").fetch_one(&pool).await.unwrap();
+    let nk = keys::generate();
+    let node_id: Uuid = sqlx::query_scalar("INSERT INTO nodes (name, token_prefix, token_hash, ram_free_mb, disk_free_mb) VALUES ('node-1',$1,$2, 9000, 80000) RETURNING id").bind(&nk.prefix).bind(&nk.hash).fetch_one(&pool).await.unwrap();
     Ctx {
         pool,
         router,
         base,
-        app_jwt: t::service_jwt(t::AUD_API, "app-a.access"),
-        app_key: ak.display,
-        node_jwt: t::service_jwt(t::AUD_AGENT, "node-1.access"),
+        app_token: t::app_token("app-a.access"),
         node_key: nk.display,
         node_id,
     }
@@ -71,7 +54,7 @@ async fn admin(c: &Ctx, m: Method, uri: &str, body: Value) -> (StatusCode, Value
     let req = Request::builder()
         .method(m)
         .uri(uri)
-        .header("cf-access-jwt-assertion", t::user_jwt(t::AUD_ADMIN, ADMIN))
+        .header("authorization", format!("Bearer {}", t::admin_token(ADMIN)))
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
@@ -110,8 +93,6 @@ async fn agent_socket(
     let mut req = format!("ws://{}/v1/agent/ws", c.base)
         .into_client_request()
         .unwrap();
-    req.headers_mut()
-        .insert("cf-access-jwt-assertion", c.node_jwt.parse().unwrap());
     req.headers_mut().insert(
         "authorization",
         format!("Bearer {}", c.node_key).parse().unwrap(),
@@ -150,8 +131,7 @@ fn http() -> reqwest::Client {
 fn chat(c: &Ctx, body: Value) -> reqwest::RequestBuilder {
     http()
         .post(format!("http://{}/v1/ai/chat/completions", c.base))
-        .header("cf-access-jwt-assertion", &c.app_jwt)
-        .bearer_auth(&c.app_key)
+        .bearer_auth(&c.app_token)
         .json(&body)
 }
 
@@ -234,7 +214,6 @@ async fn heartbeat_hands_out_placements_and_records_state(pool: PgPool) {
     let hb = |body: Value| {
         http()
             .post(format!("http://{}/v1/agent/heartbeat", c.base))
-            .header("cf-access-jwt-assertion", &c.node_jwt)
             .bearer_auth(&c.node_key)
             .json(&body)
             .send()
@@ -329,8 +308,7 @@ async fn non_stream_chat_and_embeddings(pool: PgPool) {
     let req = tokio::spawn(
         http()
             .post(format!("http://{}/v1/ai/embeddings", c.base))
-            .header("cf-access-jwt-assertion", &c.app_jwt)
-            .bearer_auth(&c.app_key)
+            .bearer_auth(&c.app_token)
             .json(&json!({"model":"embed-m","input":["a","b"]}))
             .send(),
     );
@@ -352,8 +330,7 @@ async fn non_stream_chat_and_embeddings(pool: PgPool) {
     // Wrong kind for the route.
     let r = http()
         .post(format!("http://{}/v1/ai/embeddings", c.base))
-        .header("cf-access-jwt-assertion", &c.app_jwt)
-        .bearer_auth(&c.app_key)
+        .bearer_auth(&c.app_token)
         .json(&json!({"model":"chat-m","input":["a"]}))
         .send()
         .await
@@ -442,7 +419,6 @@ async fn app_rules(pool: PgPool) {
     assert_eq!(r.status(), 401);
     let r = http()
         .post(format!("http://{}/v1/ai/chat/completions", c.base))
-        .header("cf-access-jwt-assertion", &c.node_jwt)
         .bearer_auth(&c.node_key)
         .json(&msg("qwen-test", false))
         .send()

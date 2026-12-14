@@ -18,8 +18,8 @@ check: db-up handler-build
     cargo deny check
 
 # Run the server locally with the dashboard login off. Open http://127.0.0.1:8099/ (landing) and /ui.
-# The team domain and AUD values are placeholders: the API routes will refuse every call, which is fine for a look.
+# The API routes need real SSO tokens and will refuse every call, which is fine for a look.
 dev: db-up
-    HIVER_ACCESS_TEAM_DOMAIN=dev.cloudflareaccess.com HIVER_AUD_API=dev HIVER_AUD_AGENT=dev HIVER_AUD_ADMIN=dev \
-    HIVER_MASTER_KEY=$(printf '11%.0s' $(seq 32)) HIVER_BLOB_DIR=/tmp/hiver-dev-blobs HIVER_UI_AUTH=none HIVER_BIND=127.0.0.1:8099 \
+    HIVER_PUBLIC_URL=http://127.0.0.1:8099 HIVER_MASTER_KEY=$(printf '11%.0s' $(seq 32)) \
+    HIVER_BLOB_DIR=/tmp/hiver-dev-blobs HIVER_UI_AUTH=none HIVER_BIND=127.0.0.1:8099 \
     cargo run -p hiver-server

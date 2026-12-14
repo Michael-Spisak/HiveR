@@ -1,4 +1,4 @@
-//! Cloudflare Access JWT verification (RS256). Keys come from the team's JWKS endpoint.
+//! Verification of SSO tokens (ES256). Keys come from the SSO's JWKS endpoint.
 
 use std::{
     sync::Mutex,
@@ -6,15 +6,7 @@ use std::{
 };
 
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
-use serde::Deserialize;
-
-#[derive(Debug, Deserialize)]
-pub struct Claims {
-    /// Service tokens: the token's client id.
-    pub common_name: Option<String>,
-    /// Logged-in users.
-    pub email: Option<String>,
-}
+use serde_json::Value;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum JwtError {
@@ -37,7 +29,7 @@ enum Source {
     },
 }
 
-pub struct AccessVerifier {
+pub struct Verifier {
     issuer: String,
     source: Source,
 }
@@ -45,17 +37,17 @@ pub struct AccessVerifier {
 const CACHE_TTL: Duration = Duration::from_secs(3600);
 const REFETCH_MIN_GAP: Duration = Duration::from_secs(30);
 
-impl AccessVerifier {
-    /// Production: fetch keys from `https://<team>/cdn-cgi/access/certs`.
-    pub fn remote(team_domain: &str) -> Result<Self, reqwest::Error> {
+impl Verifier {
+    /// Production: fetch keys from `<issuer>/oidc/jwks.json`.
+    pub fn remote(issuer: &str) -> Result<Self, reqwest::Error> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
-            issuer: format!("https://{team_domain}"),
+            issuer: issuer.to_owned(),
             source: Source::Remote {
-                url: format!("https://{team_domain}/cdn-cgi/access/certs"),
+                url: format!("{issuer}/oidc/jwks.json"),
                 http,
                 cache: Mutex::new(None),
             },
@@ -121,21 +113,25 @@ impl AccessVerifier {
         }
     }
 
-    /// Check signature, expiry, issuer and that `aud` contains `audience`.
-    pub async fn verify(&self, token: &str, audience: &str) -> Result<Claims, JwtError> {
+    /// Check signature, expiry, issuer, audience and the header `typ`. The SSO signs ID, access,
+    /// logout and deletion tokens with one key, so callers must say which kind they expect.
+    pub async fn verify(&self, token: &str, audience: &str, typ: &str) -> Result<Value, JwtError> {
         let header = decode_header(token).map_err(|_| JwtError::Malformed)?;
-        if header.alg != Algorithm::RS256 {
+        if header.alg != Algorithm::ES256 {
             return Err(JwtError::Invalid("algorithm".into()));
+        }
+        if !header.typ.is_some_and(|t| t.eq_ignore_ascii_case(typ)) {
+            return Err(JwtError::Invalid("token type".into()));
         }
         let kid = header.kid.ok_or(JwtError::Malformed)?;
         let key = self.key_for(&kid).await?;
 
-        let mut v = Validation::new(Algorithm::RS256);
+        let mut v = Validation::new(Algorithm::ES256);
         v.set_audience(&[audience]);
         v.set_issuer(&[self.issuer.as_str()]);
         v.set_required_spec_claims(&["exp", "aud", "iss"]);
         v.leeway = 30;
-        decode::<Claims>(token, &key, &v)
+        decode::<Value>(token, &key, &v)
             .map(|d| d.claims)
             .map_err(|e| JwtError::Invalid(e.to_string()))
     }

@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 async fn app(pool: &PgPool) -> Uuid {
     hiver_server::registry::sync(pool).await.unwrap();
-    sqlx::query_scalar("INSERT INTO apps (name, access_client_id, allowed_job_types) VALUES ('app-a','a.access','{echo}') RETURNING id").fetch_one(pool).await.unwrap()
+    sqlx::query_scalar("INSERT INTO apps (name, sso_client_id, allowed_job_types) VALUES ('app-a','a.access','{echo}') RETURNING id").fetch_one(pool).await.unwrap()
 }
 
 async fn job(pool: &PgPool, app: Uuid, state: &str, age_days: i32) -> Uuid {
@@ -157,7 +157,7 @@ async fn stuck_runs_fail_and_free_the_slot(pool: PgPool) {
     let node = |n: &'static str| {
         let pool = pool.clone();
         async move {
-            sqlx::query_scalar::<_, Uuid>("INSERT INTO nodes (name, access_client_id, token_prefix, token_hash, draining) VALUES ($1,$1,$1,'\\x01', true) RETURNING id").bind(n).fetch_one(&pool).await.unwrap()
+            sqlx::query_scalar::<_, Uuid>("INSERT INTO nodes (name, token_prefix, token_hash, draining) VALUES ($1,$1,'\\x01', true) RETURNING id").bind(n).fetch_one(&pool).await.unwrap()
         }
     };
     let (n1, n2, n3) = (node("n1").await, node("n2").await, node("n3").await);

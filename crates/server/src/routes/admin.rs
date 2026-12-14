@@ -9,13 +9,13 @@ use axum::{
 use hiver_core::{
     api::{
         admin::{
-            AppView, AuditView, CreateApp, CreateNode, KeyCreated, NodeCreated, NodeView, PatchApp,
+            AppView, AuditView, CreateApp, CreateNode, NodeCreated, NodeView, PatchApp,
             PatchJobType, SecretCreated,
         },
         app::JobList,
     },
     job::types::registry,
-    keys::{self, KeyKind},
+    keys,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -36,8 +36,6 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/apps", post(create_app).get(list_apps))
         .route("/apps/{id}", patch(patch_app))
-        .route("/apps/{id}/keys", post(create_key))
-        .route("/apps/{id}/keys/{key}", delete(revoke_key))
         .route("/apps/{id}/webhook-secret", post(rotate_webhook_secret))
         .route("/nodes", post(create_node).get(list_nodes))
         .route("/nodes/{id}/token", post(rotate_node_token))
@@ -92,7 +90,7 @@ pub(super) async fn audit_tx(
 struct AppRow {
     id: Uuid,
     name: String,
-    access_client_id: String,
+    sso_client_id: String,
     allowed_job_types: Vec<String>,
     webhook_url: Option<String>,
     max_queued: i32,
@@ -105,7 +103,7 @@ struct AppRow {
 
 macro_rules! app_cols {
     () => {
-        "id, name, access_client_id, allowed_job_types, webhook_url, max_queued, max_jobs_per_day, max_attempts_cap, rate_per_sec, enabled, ai_enabled"
+        "id, name, sso_client_id, allowed_job_types, webhook_url, max_queued, max_jobs_per_day, max_attempts_cap, rate_per_sec, enabled, ai_enabled"
     };
 }
 
@@ -114,7 +112,7 @@ impl From<AppRow> for AppView {
         Self {
             id: r.id,
             name: r.name,
-            access_client_id: r.access_client_id,
+            sso_client_id: r.sso_client_id,
             allowed_job_types: r.allowed_job_types,
             webhook_url: r.webhook_url,
             max_queued: r.max_queued,
@@ -140,7 +138,7 @@ fn check_types(types: &[String]) -> Result<(), ApiError> {
 
 fn check_client_id(s: &str) -> Result<(), ApiError> {
     if s.is_empty() || s.len() > 128 || !s.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(ApiError::bad_request("invalid access_client_id"));
+        return Err(ApiError::bad_request("invalid sso_client_id"));
     }
     Ok(())
 }
@@ -151,14 +149,14 @@ async fn create_app(
     ApiJson(r): ApiJson<CreateApp>,
 ) -> Result<(StatusCode, Json<AppView>), ApiError> {
     check_types(&r.allowed_job_types)?;
-    check_client_id(&r.access_client_id)?;
+    check_client_id(&r.sso_client_id)?;
     let mut tx = st.pool.begin().await.map_err(db)?;
     let row: AppRow = sqlx::query_as(concat!(
-        "INSERT INTO apps (name, access_client_id, allowed_job_types) VALUES ($1, $2, $3) RETURNING ",
+        "INSERT INTO apps (name, sso_client_id, allowed_job_types) VALUES ($1, $2, $3) RETURNING ",
         app_cols!()
     ))
     .bind(&r.name)
-    .bind(&r.access_client_id)
+    .bind(&r.sso_client_id)
     .bind(&r.allowed_job_types)
     .fetch_one(&mut *tx)
     .await
@@ -238,69 +236,6 @@ async fn patch_app(
     Ok(Json(row.into()))
 }
 
-async fn create_key(
-    State(st): State<AppState>,
-    AdminAuth(a): AdminAuth,
-    Path(app): Path<Uuid>,
-) -> Result<(StatusCode, Json<KeyCreated>), ApiError> {
-    let k = keys::generate(KeyKind::App);
-    let mut tx = st.pool.begin().await.map_err(db)?;
-    let id: Option<(Uuid,)> = sqlx::query_as(
-        "INSERT INTO app_keys (app_id, prefix, key_hash) SELECT id, $2, $3 FROM apps WHERE id = $1 RETURNING id",
-    )
-    .bind(app)
-    .bind(&k.prefix)
-    .bind(&k.hash)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(db)?;
-    let (key_id,) = id.ok_or_else(ApiError::not_found)?;
-    audit_tx(
-        &mut tx,
-        &a.email,
-        "app.key.create",
-        ("app", &app.to_string()),
-        json!({ "key_id": key_id, "prefix": k.prefix }),
-    )
-    .await?;
-    tx.commit().await.map_err(db)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(KeyCreated {
-            key_id,
-            key: k.display,
-        }),
-    ))
-}
-
-async fn revoke_key(
-    State(st): State<AppState>,
-    AdminAuth(a): AdminAuth,
-    Path((app, key)): Path<(Uuid, Uuid)>,
-) -> Result<StatusCode, ApiError> {
-    let mut tx = st.pool.begin().await.map_err(db)?;
-    let n = sqlx::query("UPDATE app_keys SET revoked_at = now() WHERE id = $1 AND app_id = $2 AND revoked_at IS NULL")
-        .bind(key)
-        .bind(app)
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?
-        .rows_affected();
-    if n == 0 {
-        return Err(ApiError::not_found());
-    }
-    audit_tx(
-        &mut tx,
-        &a.email,
-        "app.key.revoke",
-        ("app", &app.to_string()),
-        json!({ "key_id": key }),
-    )
-    .await?;
-    tx.commit().await.map_err(db)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 async fn rotate_webhook_secret(
     State(st): State<AppState>,
     AdminAuth(a): AdminAuth,
@@ -338,7 +273,6 @@ async fn rotate_webhook_secret(
 struct NodeRow {
     id: Uuid,
     name: String,
-    access_client_id: String,
     os: Option<String>,
     agent_version: Option<String>,
     enabled: bool,
@@ -348,7 +282,7 @@ struct NodeRow {
 
 macro_rules! node_cols {
     () => {
-        "id, name, access_client_id, os, agent_version, enabled, revoked_at, last_seen_at"
+        "id, name, os, agent_version, enabled, revoked_at, last_seen_at"
     };
 }
 
@@ -357,7 +291,6 @@ impl From<NodeRow> for NodeView {
         Self {
             id: r.id,
             name: r.name,
-            access_client_id: r.access_client_id,
             os: r.os,
             agent_version: r.agent_version,
             enabled: r.enabled,
@@ -372,15 +305,13 @@ async fn create_node(
     AdminAuth(a): AdminAuth,
     ApiJson(r): ApiJson<CreateNode>,
 ) -> Result<(StatusCode, Json<NodeCreated>), ApiError> {
-    check_client_id(&r.access_client_id)?;
-    let k = keys::generate(KeyKind::Node);
+    let k = keys::generate();
     let mut tx = st.pool.begin().await.map_err(db)?;
     let row: NodeRow = sqlx::query_as(concat!(
-        "INSERT INTO nodes (name, access_client_id, token_prefix, token_hash) VALUES ($1, $2, $3, $4) RETURNING ",
+        "INSERT INTO nodes (name, token_prefix, token_hash) VALUES ($1, $2, $3) RETURNING ",
         node_cols!()
     ))
     .bind(&r.name)
-    .bind(&r.access_client_id)
     .bind(&k.prefix)
     .bind(&k.hash)
     .fetch_one(&mut *tx)
@@ -424,7 +355,7 @@ async fn rotate_node_token(
     AdminAuth(a): AdminAuth,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let k = keys::generate(KeyKind::Node);
+    let k = keys::generate();
     let mut tx = st.pool.begin().await.map_err(db)?;
     let n = sqlx::query(
         "UPDATE nodes SET token_prefix = $2, token_hash = $3 WHERE id = $1 AND revoked_at IS NULL",

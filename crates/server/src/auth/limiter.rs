@@ -16,6 +16,14 @@ impl RateLimiter {
         self.allow_at(key, per_sec, Instant::now())
     }
 
+    /// True if the bucket is empty now. Takes nothing from it.
+    pub fn exhausted(&self, key: Uuid, per_sec: i32) -> bool {
+        let rate = f64::from(per_sec.max(1));
+        let m = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        m.get(&key)
+            .is_some_and(|(t, last)| t + last.elapsed().as_secs_f64() * rate < 1.0)
+    }
+
     fn allow_at(&self, key: Uuid, per_sec: i32, now: Instant) -> bool {
         let rate = f64::from(per_sec.max(1));
         let cap = rate * 2.0;

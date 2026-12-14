@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use hiver_server::{
     app::{self, AppState},
-    auth::{Auth, jwt::AccessVerifier, limiter::RateLimiter},
+    auth::{Auth, jwt::Verifier, limiter::RateLimiter},
     blobs::BlobStore,
     config::Config,
     crypto::Crypto,
@@ -80,10 +80,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState {
         pool,
         auth: Arc::new(Auth {
-            verifier: AccessVerifier::remote(&cfg.access_team_domain)?,
-            aud_api: cfg.aud_api.clone(),
-            aud_agent: cfg.aud_agent.clone(),
-            aud_admin: cfg.aud_admin.clone(),
+            verifier: Verifier::remote(&cfg.sso_issuer)?,
+            issuer: cfg.sso_issuer.clone(),
+            client_id: cfg.sso_client_id.clone(),
+            client_secret: cfg.sso_client_secret.clone(),
+            public_url: cfg.public_url.clone(),
         }),
         limiter: Arc::new(RateLimiter::default()),
         blobs,

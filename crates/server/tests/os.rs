@@ -5,7 +5,7 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
 };
-use hiver_core::keys::{self, KeyKind};
+use hiver_core::keys;
 use hiver_server::{
     app,
     queue::{NewJob, create_job},
@@ -22,7 +22,6 @@ const ADMIN: &str = "admin@example.com";
 #[derive(Clone)]
 struct Node {
     id: Uuid,
-    jwt: String,
     key: String,
 }
 
@@ -33,14 +32,17 @@ struct Ctx {
 }
 
 async fn add_node(c: &Ctx, name: &str) -> Node {
-    let k = keys::generate(KeyKind::Node);
-    let id: Uuid = sqlx::query_scalar("INSERT INTO nodes (name, access_client_id, token_prefix, token_hash) VALUES ($1,$2,$3,$4) RETURNING id")
-        .bind(name).bind(format!("{name}.access")).bind(&k.prefix).bind(&k.hash).fetch_one(&c.pool).await.unwrap();
-    let n = Node {
-        id,
-        jwt: t::service_jwt(t::AUD_AGENT, &format!("{name}.access")),
-        key: k.display,
-    };
+    let k = keys::generate();
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO nodes (name, token_prefix, token_hash) VALUES ($1,$2,$3) RETURNING id",
+    )
+    .bind(name)
+    .bind(&k.prefix)
+    .bind(&k.hash)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    let n = Node { id, key: k.display };
     let (s, _) = node_call(c, &n, Method::POST, "/v1/agent/register", json!({"agent_version":"0.1.0","os":"linux","arch":"x86_64","cpu_cores":2,"job_types":["echo"]})).await;
     assert_eq!(s, StatusCode::OK);
     n
@@ -48,12 +50,7 @@ async fn add_node(c: &Ctx, name: &str) -> Node {
 
 async fn setup(pool: PgPool) -> Ctx {
     let state = t::state(pool.clone()).await;
-    let app_id: Uuid = sqlx::query_scalar("INSERT INTO apps (name, access_client_id, allowed_job_types) VALUES ('app-a','app-a.access','{echo}') RETURNING id").fetch_one(&pool).await.unwrap();
-    sqlx::query("INSERT INTO admin_users (email) VALUES ($1)")
-        .bind(ADMIN)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let app_id: Uuid = sqlx::query_scalar("INSERT INTO apps (name, sso_client_id, allowed_job_types) VALUES ('app-a','app-a.access','{echo}') RETURNING id").fetch_one(&pool).await.unwrap();
     Ctx {
         router: app::router(state),
         pool,
@@ -98,10 +95,7 @@ async fn node_call(c: &Ctx, n: &Node, m: Method, uri: &str, body: Value) -> (Sta
         c,
         m,
         uri,
-        &[
-            ("cf-access-jwt-assertion", n.jwt.clone()),
-            ("authorization", format!("Bearer {}", n.key)),
-        ],
+        &[("authorization", format!("Bearer {}", n.key))],
         Body::from(body.to_string()),
         true,
     )
@@ -114,7 +108,7 @@ async fn admin_as(c: &Ctx, email: &str, m: Method, uri: &str, body: Value) -> (S
         c,
         m,
         uri,
-        &[("cf-access-jwt-assertion", t::user_jwt(t::AUD_ADMIN, email))],
+        &[("authorization", format!("Bearer {}", t::admin_token(email)))],
         Body::from(body.to_string()),
         true,
     )
@@ -193,18 +187,14 @@ async fn only_admins_can_start_or_approve(pool: PgPool) {
     let uri = format!("/v1/admin/nodes/{}/os/check", n.id);
     for (who, (s, _)) in [
         (
-            "user not in admin_users",
-            admin_as(&c, "stranger@example.com", Method::POST, &uri, json!({})).await,
-        ),
-        (
             "app token",
             call(
                 &c,
                 Method::POST,
                 &uri,
                 &[(
-                    "cf-access-jwt-assertion",
-                    t::service_jwt(t::AUD_API, "app-a.access"),
+                    "authorization",
+                    format!("Bearer {}", t::app_token("app-a.access")),
                 )],
                 Body::from("{}"),
                 true,
@@ -598,7 +588,7 @@ async fn releases_are_stored_newest_wins_and_nodes_only_download(pool: PgPool) {
                 c,
                 Method::POST,
                 &uri,
-                &[("cf-access-jwt-assertion", t::user_jwt(t::AUD_ADMIN, ADMIN))],
+                &[("authorization", format!("Bearer {}", t::admin_token(ADMIN)))],
                 Body::from(bytes),
                 false,
             )
@@ -651,10 +641,7 @@ async fn releases_are_stored_newest_wins_and_nodes_only_download(pool: PgPool) {
         &c,
         Method::GET,
         dl,
-        &[
-            ("cf-access-jwt-assertion", n.jwt.clone()),
-            ("authorization", format!("Bearer {}", n.key)),
-        ],
+        &[("authorization", format!("Bearer {}", n.key))],
         Body::empty(),
         false,
     )
@@ -678,8 +665,8 @@ async fn releases_are_stored_newest_wins_and_nodes_only_download(pool: PgPool) {
         Method::GET,
         dl,
         &[(
-            "cf-access-jwt-assertion",
-            t::service_jwt(t::AUD_API, "app-a.access"),
+            "authorization",
+            format!("Bearer {}", t::app_token("app-a.access")),
         )],
         Body::empty(),
         false,
@@ -728,16 +715,20 @@ async fn rotations_are_admin_only_validated_and_offered_to_nodes(pool: PgPool) {
         );
     }
     assert_eq!(
-        admin_as(
+        call(
             &c,
-            "stranger@example.com",
             Method::POST,
             uri,
-            json!({"new_key":"44".repeat(32),"signature":sig})
+            &[(
+                "authorization",
+                format!("Bearer {}", t::app_token("app-a.access"))
+            )],
+            Body::from(json!({"new_key":"44".repeat(32),"signature":sig}).to_string()),
+            true
         )
         .await
         .0,
-        StatusCode::UNAUTHORIZED
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
         node_call(&c, &n, Method::POST, uri, body).await.0,
@@ -802,7 +793,7 @@ async fn a_squatting_release_can_be_deleted_so_the_real_one_goes_up(pool: PgPool
                 c,
                 Method::POST,
                 &uri,
-                &[("cf-access-jwt-assertion", t::user_jwt(t::AUD_ADMIN, ADMIN))],
+                &[("authorization", format!("Bearer {}", t::admin_token(ADMIN)))],
                 Body::from(vec![byte; 2048]),
                 false,
             )
@@ -819,10 +810,20 @@ async fn a_squatting_release_can_be_deleted_so_the_real_one_goes_up(pool: PgPool
     assert_eq!(latest(&c, &n).await.as_deref(), Some("9.9.9"));
     let del = "/v1/admin/releases/9.9.9?os=linux&arch=x86_64";
     assert_eq!(
-        admin_as(&c, "stranger@example.com", Method::DELETE, del, json!(null))
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
+        call(
+            &c,
+            Method::DELETE,
+            del,
+            &[(
+                "authorization",
+                format!("Bearer {}", t::app_token("app-a.access"))
+            )],
+            Body::from(json!(null).to_string()),
+            true
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
         node_call(&c, &n, Method::DELETE, del, json!(null)).await.0,

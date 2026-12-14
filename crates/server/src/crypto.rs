@@ -41,14 +41,6 @@ impl Crypto {
         hex::encode(m.finalize().into_bytes())
     }
 
-    pub fn csrf_ok(&self, email: &str, given: &str) -> bool {
-        let want = self.csrf_token(email);
-        bool::from(subtle::ConstantTimeEq::ct_eq(
-            want.as_bytes(),
-            given.as_bytes(),
-        ))
-    }
-
     /// `aad` binds the ciphertext to its owner (the app id), so rows cannot be swapped.
     pub fn encrypt(&self, plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
         let mut nonce = [0u8; NONCE_LEN];
@@ -103,9 +95,8 @@ mod tests {
     fn csrf_tokens_bind_to_admin_and_key() {
         let c = Crypto::new(&[7; 32]);
         let t = c.csrf_token("a@example.com");
-        assert!(c.csrf_ok("a@example.com", &t));
-        assert!(!c.csrf_ok("b@example.com", &t));
-        assert!(!c.csrf_ok("a@example.com", ""));
-        assert!(!Crypto::new(&[8; 32]).csrf_ok("a@example.com", &t));
+        assert_eq!(t, c.csrf_token("a@example.com"));
+        assert_ne!(t, c.csrf_token("b@example.com"));
+        assert_ne!(t, Crypto::new(&[8; 32]).csrf_token("a@example.com"));
     }
 }

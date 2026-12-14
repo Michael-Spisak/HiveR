@@ -16,12 +16,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut cfg = Config::from_env()?;
     tokio::fs::create_dir_all(&cfg.work_dir).await?;
-    let client = Client::new(
-        &cfg.server_url,
-        &cfg.access_client_id,
-        &cfg.access_client_secret,
-        &cfg.node_token,
-    )?;
+    let client = Client::new(&cfg.server_url, &cfg.node_token)?;
 
     // Register. The server sets heartbeat and lease, and tells us which job types it accepts.
     let reg = client

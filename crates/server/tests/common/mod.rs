@@ -10,7 +10,7 @@ use uuid::Uuid;
 // ---------------------------------------------------------------- fixtures
 
 pub async fn app(pool: &PgPool, name: &str) -> Uuid {
-    sqlx::query_scalar("INSERT INTO apps (name, access_client_id) VALUES ($1, $1) RETURNING id")
+    sqlx::query_scalar("INSERT INTO apps (name, sso_client_id) VALUES ($1, $1) RETURNING id")
         .bind(name)
         .fetch_one(pool)
         .await
@@ -19,8 +19,7 @@ pub async fn app(pool: &PgPool, name: &str) -> Uuid {
 
 pub async fn node(pool: &PgPool, name: &str) -> Uuid {
     sqlx::query_scalar(
-        "INSERT INTO nodes (name, access_client_id, token_prefix, token_hash) \
-         VALUES ($1, $1, $1, '\\x00') RETURNING id",
+        "INSERT INTO nodes (name, token_prefix, token_hash) VALUES ($1, $1, '\\x00') RETURNING id",
     )
     .bind(name)
     .fetch_one(pool)

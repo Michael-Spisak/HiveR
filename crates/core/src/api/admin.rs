@@ -7,8 +7,8 @@ use uuid::Uuid;
 #[serde(deny_unknown_fields)]
 pub struct CreateApp {
     pub name: String,
-    /// Client id of the app's Cloudflare Access service token.
-    pub access_client_id: String,
+    /// Client id of the app's service client in the SSO.
+    pub sso_client_id: String,
     #[serde(default)]
     pub allowed_job_types: Vec<String>,
 }
@@ -30,7 +30,7 @@ pub struct PatchApp {
 pub struct AppView {
     pub id: Uuid,
     pub name: String,
-    pub access_client_id: String,
+    pub sso_client_id: String,
     pub allowed_job_types: Vec<String>,
     pub webhook_url: Option<String>,
     pub max_queued: i32,
@@ -39,13 +39,6 @@ pub struct AppView {
     pub rate_per_sec: i32,
     pub enabled: bool,
     pub ai_enabled: bool,
-}
-
-/// Shown once. The server stores only the hash.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct KeyCreated {
-    pub key_id: Uuid,
-    pub key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,14 +50,12 @@ pub struct SecretCreated {
 #[serde(deny_unknown_fields)]
 pub struct CreateNode {
     pub name: String,
-    pub access_client_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeView {
     pub id: Uuid,
     pub name: String,
-    pub access_client_id: String,
     pub os: Option<String>,
     pub agent_version: Option<String>,
     pub enabled: bool,

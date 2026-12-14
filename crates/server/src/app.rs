@@ -25,7 +25,7 @@ pub struct AppState {
     pub crypto: Arc<Crypto>,
     pub lease_secs: i32,
     pub hub: crate::ai_hub::Hub,
-    /// Dashboard needs an Access login. When false it is open (the Cloudflare-header guard still applies).
+    /// Dashboard needs an SSO login. When false it is open (the Cloudflare-header guard still applies).
     pub ui_login: bool,
 }
 
@@ -48,6 +48,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/v1/agent", routes::agent::routes(blob_limit))
         .nest("/v1/admin", routes::admin::routes())
         .merge(crate::landing::routes())
+        .merge(routes::session::routes())
         .nest("/ui", crate::ui::routes())
         .route("/ui/", get(crate::ui::page).layer(crate::ui::csp_layer()))
         .layer(DefaultBodyLimit::max(JSON_LIMIT))

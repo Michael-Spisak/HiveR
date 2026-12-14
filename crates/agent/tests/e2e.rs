@@ -8,17 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{
-    Router,
-    body::Body,
-    extract::{Request, State},
-    http::{HeaderName, StatusCode},
-    response::Response,
-};
+use axum::Router;
 use hiver_agent::client::{Client, ClientError};
 use hiver_core::{
     api::agent::{ClaimRequest, CompleteRequest, RegisterRequest},
-    keys::{self, KeyKind},
+    keys,
 };
 use hiver_server::{
     app::router,
@@ -30,123 +24,19 @@ use sqlx::PgPool;
 use tokio::process::{Child, Command};
 use uuid::Uuid;
 
-const NODE_CLIENT: &str = "node-1.access";
-const NODE_SECRET: &str = "edge-secret-for-tests";
+const NODE: &str = "node-1";
 const IMAGE_TAG: &str = "hiver-handler-echo:dev";
 
-/// A stand-in for the Cloudflare edge. It checks the Access service-token headers, strips any
-/// client-supplied JWT, and adds one signed for the agent audience. Same job as the real edge.
-async fn edge(State((upstream, http)): State<(String, reqwest::Client)>, req: Request) -> Response {
-    let h = req.headers();
-    let client = h
-        .get("cf-access-client-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let ok = client
-        .as_deref()
-        .is_some_and(|c| c.starts_with("node-") || c.starts_with("app-"))
-        && h.get("cf-access-client-secret")
-            .is_some_and(|v| v == NODE_SECRET);
-    if !ok {
-        return Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body(Body::empty())
-            .unwrap();
-    }
-    let aud = if client.as_deref().is_some_and(|c| c.starts_with("app-")) {
-        testing::AUD_API
-    } else {
-        testing::AUD_AGENT
-    };
-    if req
-        .headers()
-        .get("upgrade")
-        .is_some_and(|v| v == "websocket")
-    {
-        return tunnel(&upstream, aud, &client.unwrap_or_default(), req).await;
-    }
-    let (parts, body) = req.into_parts();
-    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-    let mut up = http.request(parts.method.clone(), format!("{upstream}{path}"));
-    for (k, v) in &parts.headers {
-        if !["host", "cf-access-jwt-assertion", "cf-access-client-secret"].contains(&k.as_str()) {
-            up = up.header(k, v);
-        }
-    }
-    up = up
-        .header(
-            "cf-access-jwt-assertion",
-            testing::service_jwt(aud, &client.unwrap_or_default()),
-        )
-        .body(reqwest::Body::wrap_stream(body.into_data_stream()));
-    let resp = up.send().await.unwrap();
-    let mut out = Response::builder().status(resp.status());
-    for (k, v) in resp.headers() {
-        if k != HeaderName::from_static("transfer-encoding") {
-            out = out.header(k, v);
-        }
-    }
-    out.body(Body::from_stream(resp.bytes_stream())).unwrap()
-}
-
-/// WebSocket through the fake edge: check done, add the JWT, then copy bytes both ways.
-async fn tunnel(upstream: &str, aud: &str, client: &str, mut req: Request) -> Response {
-    use hyper_util::rt::TokioIo;
-    let on_client = hyper::upgrade::on(&mut req);
-    let origin = upstream.trim_start_matches("http://");
-    let tcp = tokio::net::TcpStream::connect(origin).await.unwrap();
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-        .await
-        .unwrap();
-    tokio::spawn(conn.with_upgrades());
-    let mut up = hyper::Request::builder()
-        .method(req.method())
-        .uri(req.uri().path_and_query().map_or("/", |p| p.as_str()))
-        .header("host", origin);
-    for (k, v) in req.headers() {
-        if !["host", "cf-access-jwt-assertion", "cf-access-client-secret"].contains(&k.as_str()) {
-            up = up.header(k, v);
-        }
-    }
-    up = up.header("cf-access-jwt-assertion", testing::service_jwt(aud, client));
-    let mut resp = sender
-        .send_request(up.body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-        let on_up = hyper::upgrade::on(&mut resp);
-        tokio::spawn(async move {
-            if let (Ok(a), Ok(b)) = (on_client.await, on_up.await) {
-                let _ =
-                    tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b)).await;
-            }
-        });
-    }
-    let mut out = Response::builder().status(resp.status());
-    for (k, v) in resp.headers() {
-        out = out.header(k, v);
-    }
-    out.body(Body::empty()).unwrap()
-}
-
-/// Server, reaper and fake edge, as one in-process deployment. The address is the edge's.
+/// Server and reaper, as one in-process deployment.
 async fn start_server(
     pool: PgPool,
     lease_secs: i32,
-) -> (SocketAddr, [tokio::task::JoinHandle<()>; 3]) {
+) -> (SocketAddr, [tokio::task::JoinHandle<()>; 2]) {
     let mut state = testing::state(pool.clone()).await;
     state.lease_secs = lease_secs;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = listener.local_addr().unwrap();
+    let addr = listener.local_addr().unwrap();
     let serve = tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
-
-    let edge_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = edge_listener.local_addr().unwrap();
-    let edge_app = Router::new()
-        .fallback(edge)
-        .with_state((format!("http://{origin}"), reqwest::Client::new()));
-    let edge_task =
-        tokio::spawn(async move { axum::serve(edge_listener, edge_app).await.unwrap() });
 
     let reaper = tokio::spawn(async move {
         loop {
@@ -154,13 +44,13 @@ async fn start_server(
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
-    (addr, [serve, edge_task, reaper])
+    (addr, [serve, reaper])
 }
 
 struct Env {
     pool: PgPool,
     addr: SocketAddr,
-    server: [tokio::task::JoinHandle<()>; 3],
+    server: [tokio::task::JoinHandle<()>; 2],
     node_token: String,
     lease_secs: i32,
     app_id: Uuid,
@@ -202,16 +92,15 @@ async fn setup(pool: PgPool, lease_secs: i32, timeout_secs: i32, max_attempts: i
         })
         .await;
     let app_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO apps (name, access_client_id, allowed_job_types) VALUES ('app-a','app-a.access','{echo}') RETURNING id",
+        "INSERT INTO apps (name, sso_client_id, allowed_job_types) VALUES ('app-a','app-a.access','{echo}') RETURNING id",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    let key = keys::generate(KeyKind::Node);
+    let key = keys::generate();
     let node_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO nodes (name, access_client_id, token_prefix, token_hash) VALUES ('node-1', $1, $2, $3) RETURNING id",
+        "INSERT INTO nodes (name, token_prefix, token_hash) VALUES ('node-1', $1, $2) RETURNING id",
     )
-    .bind(NODE_CLIENT)
     .bind(&key.prefix)
     .bind(&key.hash)
     .fetch_one(&pool)
@@ -260,7 +149,7 @@ impl Env {
     }
 
     fn client(&self) -> Client {
-        Client::new(&self.url(), NODE_CLIENT, NODE_SECRET, &self.node_token).unwrap()
+        Client::new(&self.url(), &self.node_token).unwrap()
     }
 
     async fn job(&self, key: &str, params: serde_json::Value) -> Uuid {
@@ -281,18 +170,17 @@ impl Env {
 
     /// Spawn the real agent binary. Killed when dropped.
     fn agent(&self, job_types: &str, _lease_secs: u64) -> Child {
-        self.agent_for(NODE_CLIENT, &self.node_token, job_types, 2)
+        self.agent_for(NODE, &self.node_token, job_types, 2)
     }
 
     /// A second (or third) node: row in the database plus its token.
     async fn add_node(&self, name: &str) -> (Uuid, String, String) {
-        let key = keys::generate(KeyKind::Node);
-        let client = format!("{name}.access");
+        let key = keys::generate();
+        let client = name.to_owned();
         let id: Uuid = sqlx::query_scalar(
-            "INSERT INTO nodes (name, access_client_id, token_prefix, token_hash) VALUES ($1, $2, $3, $4) RETURNING id",
+            "INSERT INTO nodes (name, token_prefix, token_hash) VALUES ($1, $2, $3) RETURNING id",
         )
         .bind(name)
-        .bind(&client)
         .bind(&key.prefix)
         .bind(&key.hash)
         .fetch_one(&self.pool)
@@ -316,8 +204,6 @@ impl Env {
         Command::new(env!("CARGO_BIN_EXE_hiver-agent"))
             .envs(extra.iter().map(|(k, v)| (*k, v.as_str())))
             .env("HIVER_SERVER_URL", self.url())
-            .env("HIVER_ACCESS_CLIENT_ID", client)
-            .env("HIVER_ACCESS_CLIENT_SECRET", NODE_SECRET)
             .env("HIVER_NODE_TOKEN", token)
             .env("HIVER_MAX_SLOTS", slots.to_string())
             .env("HIVER_WORK_DIR", self.work.join(client))
@@ -693,7 +579,7 @@ async fn two_nodes_share_work_and_a_revoked_node_stops(pool: PgPool) {
     let _g = SERIAL.lock().await;
     let e = setup(pool, 4, 600, 3).await; // 4 s lease -> 1 s heartbeat
     let (id2, client2, token2) = e.add_node("node-2").await;
-    let mut a1 = e.agent_for(NODE_CLIENT, &e.node_token, "echo", 1);
+    let mut a1 = e.agent_for(NODE, &e.node_token, "echo", 1);
     let mut a2 = e.agent_for(&client2, &token2, "echo", 1);
 
     let jobs: Vec<Uuid> = {
@@ -757,7 +643,7 @@ async fn two_nodes_share_work_and_a_revoked_node_stops(pool: PgPool) {
     let _ = (long, long2);
 }
 
-// ---------------------------------------------------------------- AI through the edge
+// ---------------------------------------------------------------- AI end to end
 
 /// Stands in for llama-server: same flags, `/health`, chat completions with and without streaming.
 /// Exits when its parent (the agent) is gone, since a killed agent cannot clean up its children.
@@ -791,7 +677,7 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 "#;
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn chat_streams_end_to_end_through_the_edge_and_503_when_the_node_goes(pool: PgPool) {
+async fn chat_streams_end_to_end_and_503_when_the_node_goes(pool: PgPool) {
     use sha2::{Digest, Sha256};
     let e = setup(pool, 4, 600, 3).await;
     let dir = std::env::temp_dir().join(format!("hiver-ai-{}", Uuid::new_v4()));
@@ -840,26 +726,16 @@ async fn chat_streams_end_to_end_through_the_edge_and_503_when_the_node_goes(poo
         .await
         .unwrap();
 
-    // The app: AI on, one key.
-    let ak = keys::generate(KeyKind::App);
+    // The app: AI on.
     sqlx::query("UPDATE apps SET ai_enabled = true WHERE id = $1")
         .bind(e.app_id)
-        .execute(&e.pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO app_keys (app_id, prefix, key_hash) VALUES ($1, $2, $3)")
-        .bind(e.app_id)
-        .bind(&ak.prefix)
-        .bind(&ak.hash)
         .execute(&e.pool)
         .await
         .unwrap();
     let chat = |stream: bool| {
         reqwest::Client::new()
             .post(format!("{}/v1/ai/chat/completions", e.url()))
-            .header("cf-access-client-id", "app-a.access")
-            .header("cf-access-client-secret", NODE_SECRET)
-            .bearer_auth(&ak.display)
+            .bearer_auth(testing::app_token("app-a.access"))
             .json(&json!({"model":"fake-1b","messages":[{"role":"user","content":"hi"}],"stream":stream}))
             .send()
     };
@@ -867,7 +743,7 @@ async fn chat_streams_end_to_end_through_the_edge_and_503_when_the_node_goes(poo
     assert_eq!(chat(false).await.unwrap().status(), 503, "no node yet");
 
     let agent = e.agent_with(
-        NODE_CLIENT,
+        NODE,
         &e.node_token,
         "echo",
         1,
@@ -972,7 +848,7 @@ async fn chat_streams_end_to_end_through_the_edge_and_503_when_the_node_goes(poo
 async fn window_closing_drains_the_node_and_gives_the_attempt_back(pool: PgPool) {
     let e = setup(pool, 4, 600, 3).await; // 1 s heartbeat
     let _agent = e.agent_with(
-        NODE_CLIENT,
+        NODE,
         &e.node_token,
         "echo",
         1,
@@ -1127,7 +1003,7 @@ mod updates {
     }
 
     fn client(e: &Env) -> Client {
-        Client::new(&e.url(), NODE_CLIENT, NODE_SECRET, &e.node_token).unwrap()
+        Client::new(&e.url(), &e.node_token).unwrap()
     }
 
     fn exe_in(dir: &std::path::Path) -> std::path::PathBuf {

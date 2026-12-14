@@ -18,7 +18,7 @@ pub enum ClientError {
     /// The server no longer honors this lease (409). Drop the work.
     #[error("lease lost")]
     LeaseLost,
-    /// 401 or 403: the node token or Access token was revoked or is wrong. Retrying will not help.
+    /// 401 or 403: the node token was revoked or is wrong. Retrying will not help.
     #[error("credentials rejected by the server")]
     Unauthorized,
     #[error("server returned {0}")]
@@ -44,22 +44,10 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(
-        base: &str,
-        access_client_id: &str,
-        access_client_secret: &str,
-        node_token: &str,
-    ) -> Result<Self, ClientError> {
+    pub fn new(base: &str, node_token: &str) -> Result<Self, ClientError> {
         use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
         let bad = |_| ClientError::Blob("credential is not a valid header value".into());
         let mut headers = HeaderMap::new();
-        headers.insert(
-            "cf-access-client-id",
-            HeaderValue::from_str(access_client_id).map_err(bad)?,
-        );
-        let mut secret = HeaderValue::from_str(access_client_secret).map_err(bad)?;
-        secret.set_sensitive(true);
-        headers.insert("cf-access-client-secret", secret);
         let mut bearer = HeaderValue::from_str(&format!("Bearer {node_token}")).map_err(bad)?;
         bearer.set_sensitive(true);
         headers.insert(AUTHORIZATION, bearer);

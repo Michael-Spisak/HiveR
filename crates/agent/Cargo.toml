@@ -33,8 +33,6 @@ axum = "0.8.9"
 ed25519-dalek = "3.0.0"
 hiver-server = { path = "../server", version = "0.0.0", features = ["testing"] }
 http-body-util = "0.1.5"
-hyper = { version = "1", features = ["client", "http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["stream", "json", "rustls"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "time", "json", "migrate", "macros"] }
 time = "0.3.55"

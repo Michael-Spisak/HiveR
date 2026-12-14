@@ -1,12 +1,12 @@
 //! HTTP-level tests: authentication, role separation, tenant isolation, input limits, flows.
-//! A fake Cloudflare Access key signs the JWTs. Requests go through the real router.
+//! A fake SSO key signs the service tokens. Requests go through the real router.
 
 use axum::{
     Router,
     body::Body,
     http::{Method, Request, StatusCode},
 };
-use hiver_core::keys::{self, KeyKind};
+use hiver_core::keys;
 use hiver_server::{app, testing as t};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -18,7 +18,6 @@ const ADMIN_EMAIL: &str = "admin@example.com";
 
 #[derive(Clone)]
 struct Creds {
-    jwt: String,
     bearer: Option<String>,
 }
 
@@ -34,25 +33,16 @@ struct Ctx {
 }
 
 async fn make_app(pool: &PgPool, name: &str) -> (Uuid, Creds) {
-    let id: Uuid = sqlx::query_scalar("INSERT INTO apps (name, access_client_id, allowed_job_types) VALUES ($1, $2, '{echo}') RETURNING id")
+    let id: Uuid = sqlx::query_scalar("INSERT INTO apps (name, sso_client_id, allowed_job_types) VALUES ($1, $2, '{echo}') RETURNING id")
         .bind(name)
         .bind(format!("{name}.access"))
         .fetch_one(pool)
         .await
         .unwrap();
-    let k = keys::generate(KeyKind::App);
-    sqlx::query("INSERT INTO app_keys (app_id, prefix, key_hash) VALUES ($1, $2, $3)")
-        .bind(id)
-        .bind(&k.prefix)
-        .bind(&k.hash)
-        .execute(pool)
-        .await
-        .unwrap();
     (
         id,
         Creds {
-            jwt: t::service_jwt(t::AUD_API, &format!("{name}.access")),
-            bearer: Some(k.display),
+            bearer: Some(t::app_token(&format!("{name}.access"))),
         },
     )
 }
@@ -61,30 +51,25 @@ async fn setup(pool: PgPool) -> Ctx {
     let state = t::state(pool.clone()).await;
     let (app_a_id, app_a) = make_app(&pool, "app-a").await;
     let (_, app_b) = make_app(&pool, "app-b").await;
-    let nk = keys::generate(KeyKind::Node);
-    let node_id: Uuid = sqlx::query_scalar("INSERT INTO nodes (name, access_client_id, token_prefix, token_hash) VALUES ('node-1', 'node-1.access', $1, $2) RETURNING id")
-        .bind(&nk.prefix)
-        .bind(&nk.hash)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO admin_users (email) VALUES ($1)")
-        .bind(ADMIN_EMAIL)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let nk = keys::generate();
+    let node_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO nodes (name, token_prefix, token_hash) VALUES ('node-1', $1, $2) RETURNING id",
+    )
+    .bind(&nk.prefix)
+    .bind(&nk.hash)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     Ctx {
         router: app::router(state),
         pool,
         app_a,
         app_b,
         node: Creds {
-            jwt: t::service_jwt(t::AUD_AGENT, "node-1.access"),
             bearer: Some(nk.display),
         },
         admin: Creds {
-            jwt: t::user_jwt(t::AUD_ADMIN, ADMIN_EMAIL),
-            bearer: None,
+            bearer: Some(t::admin_token(ADMIN_EMAIL)),
         },
         app_a_id,
         node_id,
@@ -112,11 +97,8 @@ fn build(
     ctype: bool,
 ) -> Request<Body> {
     let mut b = Request::builder().method(method.clone()).uri(uri);
-    if let Some(c) = c {
-        b = b.header("cf-access-jwt-assertion", &c.jwt);
-        if let Some(k) = &c.bearer {
-            b = b.header("authorization", format!("Bearer {k}"));
-        }
+    if let Some(k) = c.and_then(|c| c.bearer.as_ref()) {
+        b = b.header("authorization", format!("Bearer {k}"));
     }
     if ctype {
         b = b.header("content-type", "application/json");
@@ -204,12 +186,6 @@ async fn every_route_rejects_every_wrong_role(pool: PgPool) {
         (Method::POST, "/v1/admin/apps".into(), "admin"),
         (Method::GET, "/v1/admin/apps".into(), "admin"),
         (Method::PATCH, format!("/v1/admin/apps/{id}"), "admin"),
-        (Method::POST, format!("/v1/admin/apps/{id}/keys"), "admin"),
-        (
-            Method::DELETE,
-            format!("/v1/admin/apps/{id}/keys/{id}"),
-            "admin",
-        ),
         (
             Method::POST,
             format!("/v1/admin/apps/{id}/webhook-secret"),
@@ -227,6 +203,7 @@ async fn every_route_rejects_every_wrong_role(pool: PgPool) {
         (Method::GET, "/v1/admin/audit".into(), "admin"),
     ];
     let roles = [("app", &x.app_a), ("node", &x.node), ("admin", &x.admin)];
+    let mut sent = 0;
     for (m, path, owner) in &routes {
         let anon = call(&x.router, m.clone(), path, None, &[], None).await;
         assert_eq!(
@@ -235,12 +212,17 @@ async fn every_route_rejects_every_wrong_role(pool: PgPool) {
             "{m} {path} without credentials"
         );
         for (role, creds) in roles {
+            sent += 1;
+            let from = format!("198.51.{}.{}", sent / 250, sent % 250);
             let r = call(
                 &x.router,
                 m.clone(),
                 path,
                 Some(creds),
-                &[("x-lease-token", &id.to_string())],
+                &[
+                    ("x-lease-token", &id.to_string()),
+                    ("cf-connecting-ip", &from),
+                ],
                 Some(json!({})),
             )
             .await;
@@ -251,12 +233,14 @@ async fn every_route_rejects_every_wrong_role(pool: PgPool) {
                     "{m} {path} must accept {role}"
                 );
             } else {
-                assert_eq!(
-                    r.status,
-                    StatusCode::UNAUTHORIZED,
-                    "{m} {path} must reject {role}"
-                );
-                assert_eq!(r.json()["code"], "unauthorized");
+                // A valid SSO token of the other kind lacks the scope (403). Anything else is 401.
+                let sso = role != "node" && *owner != "node";
+                let want = if sso {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::UNAUTHORIZED
+                };
+                assert_eq!(r.status, want, "{m} {path} must reject {role}");
             }
         }
     }
@@ -265,84 +249,58 @@ async fn every_route_rejects_every_wrong_role(pool: PgPool) {
 // ------------------------------------------------------------------ 401 cases
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn bad_tokens_all_give_401(pool: PgPool) {
+async fn every_bad_credential_gets_the_same_401(pool: PgPool) {
     let x = setup(pool).await;
-    let key = x.app_a.bearer.clone().unwrap();
-    let with = |jwt: String| Creds {
-        jwt,
-        bearer: Some(key.clone()),
+    let with = |bearer: String| Creds {
+        bearer: Some(bearer),
     };
-
-    let mut expired = t::claims(t::AUD_API);
-    expired["exp"] = json!(1_000_000);
-    expired["common_name"] = json!("app-a.access");
-    let mut wrong_iss = t::claims(t::AUD_API);
-    wrong_iss["iss"] = json!("https://evil.cloudflareaccess.com");
-    wrong_iss["common_name"] = json!("app-a.access");
-    let mut no_exp = t::claims(t::AUD_API);
-    no_exp.as_object_mut().unwrap().remove("exp");
-    no_exp["common_name"] = json!("app-a.access");
-    let mut forged = t::claims(t::AUD_API);
-    forged["common_name"] = json!("app-a.access");
+    let signed = |f: &dyn Fn(&mut Value)| {
+        let mut c = t::service_claims("app-a.access", "hiver:jobs");
+        f(&mut c);
+        t::sign_claims(&c, "at+jwt", false)
+    };
+    let good = t::service_claims("app-a.access", "hiver:jobs");
 
     let cases: Vec<(&str, Creds)> = vec![
-        ("garbage jwt", with("not.a.jwt".into())),
-        ("empty jwt", with(String::new())),
-        ("expired", with(t::sign_claims(&expired, false))),
-        ("wrong issuer", with(t::sign_claims(&wrong_iss, false))),
-        ("no exp", with(t::sign_claims(&no_exp, false))),
-        ("forged signature", with(t::sign_claims(&forged, true))),
+        ("no header", Creds { bearer: None }),
+        ("garbage", with("not.a.jwt".into())),
+        ("empty", with(String::new())),
+        ("expired", with(signed(&|c| c["exp"] = json!(1_000_000)))),
         (
-            "wrong aud (agent)",
-            with(t::service_jwt(t::AUD_AGENT, "app-a.access")),
+            "wrong issuer",
+            with(signed(&|c| c["iss"] = json!("https://evil.test"))),
         ),
         (
-            "wrong aud (admin)",
-            with(t::service_jwt(t::AUD_ADMIN, "app-a.access")),
+            "no exp",
+            with(signed(&|c| {
+                c.as_object_mut().unwrap().remove("exp");
+            })),
         ),
         (
-            "user token on app route",
-            with(t::user_jwt(t::AUD_API, ADMIN_EMAIL)),
+            "forged signature",
+            with(t::sign_claims(&good, "at+jwt", true)),
         ),
         (
-            "client id of another app",
-            with(t::service_jwt(t::AUD_API, "app-b.access")),
+            "token for another system",
+            with(signed(&|c| c["aud"] = json!("brain"))),
+        ),
+        ("an ID token", with(t::sign_claims(&good, "JWT", false))),
+        (
+            "a logout token",
+            with(t::sign_claims(&good, "logout+jwt", false)),
         ),
         (
-            "unknown client id",
-            with(t::service_jwt(t::AUD_API, "nobody")),
+            "a person's access token",
+            with(signed(&|c| c["sub"] = json!(Uuid::new_v4()))),
         ),
-        (
-            "valid jwt, key of another app",
-            Creds {
-                jwt: x.app_a.jwt.clone(),
-                bearer: x.app_b.bearer.clone(),
-            },
-        ),
-        (
-            "valid jwt, no key",
-            Creds {
-                jwt: x.app_a.jwt.clone(),
-                bearer: None,
-            },
-        ),
-        (
-            "valid jwt, malformed key",
-            Creds {
-                jwt: x.app_a.jwt.clone(),
-                bearer: Some("hvr_app_xx_yy".into()),
-            },
-        ),
-        (
-            "valid jwt, node token as key",
-            Creds {
-                jwt: x.app_a.jwt.clone(),
-                bearer: x.node.bearer.clone(),
-            },
-        ),
+        ("unknown client", with(t::app_token("nobody"))),
+        ("node token", x.node.clone()),
     ];
-    for (name, c) in cases {
-        let r = call(&x.router, Method::GET, "/v1/jobs", Some(&c), &[], None).await;
+    for (i, (name, c)) in cases.into_iter().enumerate() {
+        // A fresh source address each time, so the failure limit stays out of this test.
+        let from = format!("198.51.100.{i}");
+        let ip = [("cf-connecting-ip", from.as_str())];
+        let r = call(&x.router, Method::GET, "/v1/jobs", Some(&c), &ip, None).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{name}");
         assert_eq!(
             r.json()["code"],
@@ -350,56 +308,71 @@ async fn bad_tokens_all_give_401(pool: PgPool) {
             "{name}: same body for every failure"
         );
     }
-    // Key without a JWT at all.
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn scopes_separate_jobs_ai_and_admin(pool: PgPool) {
+    let x = setup(pool).await;
+    let only = |scope: &str| Creds {
+        bearer: Some(t::service_token("app-a.access", scope)),
+    };
+    for (scope, uri) in [
+        ("hiver:ai", "/v1/jobs"),
+        ("hiver:jobs", "/v1/admin/apps"),
+        ("hiver:jobs hiver:ai", "/v1/admin/apps"),
+    ] {
+        let r = call(&x.router, Method::GET, uri, Some(&only(scope)), &[], None).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{scope} on {uri}");
+    }
+    let chat = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+    let r = call(
+        &x.router,
+        Method::POST,
+        "/v1/ai/chat/completions",
+        Some(&only("hiver:jobs")),
+        &[],
+        Some(chat),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // An admin token is not an app token, even for a registered app's client.
     let r = call(
         &x.router,
         Method::GET,
         "/v1/jobs",
-        Some(&Creds {
-            jwt: String::new(),
-            bearer: Some(key),
-        }),
+        Some(&x.admin),
         &[],
         None,
     )
     .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    // Admin not on the allow-list.
-    let stranger = Creds {
-        jwt: t::user_jwt(t::AUD_ADMIN, "stranger@example.com"),
-        bearer: None,
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn repeated_failures_from_one_address_are_slowed(pool: PgPool) {
+    let x = setup(pool).await;
+    let bad = Creds {
+        bearer: Some("nope".into()),
     };
-    assert_eq!(
-        call(
-            &x.router,
-            Method::GET,
-            "/v1/admin/apps",
-            Some(&stranger),
-            &[],
-            None
-        )
-        .await
-        .status,
-        StatusCode::UNAUTHORIZED
-    );
-    // Service token on admin route.
-    let svc = Creds {
-        jwt: t::service_jwt(t::AUD_ADMIN, "app-a.access"),
-        bearer: None,
-    };
-    assert_eq!(
-        call(
-            &x.router,
-            Method::GET,
-            "/v1/admin/apps",
-            Some(&svc),
-            &[],
-            None
-        )
-        .await
-        .status,
-        StatusCode::UNAUTHORIZED
-    );
+    let from = [("cf-connecting-ip", "203.0.113.9")];
+    let mut last = StatusCode::OK;
+    for _ in 0..40 {
+        last = call(&x.router, Method::GET, "/v1/jobs", Some(&bad), &from, None)
+            .await
+            .status;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    // Another address is not affected.
+    let r = call(
+        &x.router,
+        Method::GET,
+        "/v1/jobs",
+        Some(&x.app_a),
+        &[("cf-connecting-ip", "203.0.113.10")],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -418,7 +391,7 @@ async fn disabled_app_and_revoked_credentials_fail_at_once(pool: PgPool) {
         .status,
         StatusCode::OK
     );
-    sqlx::query("UPDATE app_keys SET revoked_at = now() WHERE app_id = $1")
+    sqlx::query("UPDATE apps SET enabled = false WHERE id = $1")
         .bind(x.app_a_id)
         .execute(&x.pool)
         .await
@@ -435,7 +408,7 @@ async fn disabled_app_and_revoked_credentials_fail_at_once(pool: PgPool) {
         .await
         .status,
         StatusCode::UNAUTHORIZED,
-        "revoked key"
+        "disabled app"
     );
 
     assert_eq!(
@@ -1164,7 +1137,7 @@ async fn bad_agent_results_are_rejected_and_retried(pool: PgPool) {
 async fn admin_manages_apps_keys_and_nodes_with_audit(pool: PgPool) {
     let x = setup(pool).await;
     let a = &x.admin;
-    let r = call(&x.router, Method::POST, "/v1/admin/apps", Some(a), &[], Some(json!({"name": "dossier", "access_client_id": "dossier.access", "allowed_job_types": ["echo"]}))).await;
+    let r = call(&x.router, Method::POST, "/v1/admin/apps", Some(a), &[], Some(json!({"name": "dossier", "sso_client_id": "dossier.access", "allowed_job_types": ["echo"]}))).await;
     assert_eq!(
         r.status,
         StatusCode::CREATED,
@@ -1179,7 +1152,7 @@ async fn admin_manages_apps_keys_and_nodes_with_audit(pool: PgPool) {
             "/v1/admin/apps",
             Some(a),
             &[],
-            Some(json!({"name": "dossier", "access_client_id": "x"}))
+            Some(json!({"name": "dossier", "sso_client_id": "x"}))
         )
         .await
         .status,
@@ -1192,7 +1165,7 @@ async fn admin_manages_apps_keys_and_nodes_with_audit(pool: PgPool) {
             "/v1/admin/apps",
             Some(a),
             &[],
-            Some(json!({"name": "bad", "access_client_id": "y", "allowed_job_types": ["rm"]}))
+            Some(json!({"name": "bad", "sso_client_id": "y", "allowed_job_types": ["rm"]}))
         )
         .await
         .status,
@@ -1205,79 +1178,31 @@ async fn admin_manages_apps_keys_and_nodes_with_audit(pool: PgPool) {
             "/v1/admin/apps",
             Some(a),
             &[],
-            Some(json!({"name": "BAD NAME", "access_client_id": "z"}))
+            Some(json!({"name": "BAD NAME", "sso_client_id": "z"}))
         )
         .await
         .status,
         StatusCode::UNPROCESSABLE_ENTITY
     );
 
-    // New key works at once; the plain key is shown once and only its hash is stored.
-    let k = call(
-        &x.router,
-        Method::POST,
-        &format!("/v1/admin/apps/{app_id}/keys"),
-        Some(a),
-        &[],
-        None,
-    )
-    .await;
-    assert_eq!(k.status, StatusCode::CREATED);
-    let (key, key_id) = (
-        k.json()["key"].as_str().unwrap().to_owned(),
-        k.json()["key_id"].as_str().unwrap().to_owned(),
-    );
+    // The new app's service token works at once, and stops when the app is disabled.
     let creds = Creds {
-        jwt: t::service_jwt(t::AUD_API, "dossier.access"),
-        bearer: Some(key.clone()),
+        bearer: Some(t::app_token("dossier.access")),
     };
-    assert_eq!(
-        call(&x.router, Method::GET, "/v1/jobs", Some(&creds), &[], None)
-            .await
-            .status,
-        StatusCode::OK
-    );
-    let stored: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM app_keys WHERE key_hash = $1 AND prefix = $2")
-            .bind(keys::parse(KeyKind::App, &key).unwrap().hash)
-            .bind(keys::parse(KeyKind::App, &key).unwrap().prefix)
-            .fetch_one(&x.pool)
-            .await
-            .unwrap();
-    assert_eq!(stored, 1);
-    assert_eq!(
-        call(
-            &x.router,
-            Method::DELETE,
-            &format!("/v1/admin/apps/{app_id}/keys/{key_id}"),
-            Some(a),
-            &[],
-            None
-        )
-        .await
-        .status,
-        StatusCode::NO_CONTENT
-    );
-    assert_eq!(
-        call(&x.router, Method::GET, "/v1/jobs", Some(&creds), &[], None)
-            .await
-            .status,
-        StatusCode::UNAUTHORIZED,
-        "revoked key fails on the next request"
-    );
-    assert_eq!(
-        call(
-            &x.router,
-            Method::DELETE,
-            &format!("/v1/admin/apps/{app_id}/keys/{key_id}"),
-            Some(a),
-            &[],
-            None
-        )
-        .await
-        .status,
-        StatusCode::NOT_FOUND
-    );
+    let list = || call(&x.router, Method::GET, "/v1/jobs", Some(&creds), &[], None);
+    assert_eq!(list().await.status, StatusCode::OK);
+    let patch = |v: Value| {
+        let uri = format!("/v1/admin/apps/{app_id}");
+        let r = &x.router;
+        async move {
+            call(r, Method::PATCH, &uri, Some(a), &[], Some(v))
+                .await
+                .status
+        }
+    };
+    assert_eq!(patch(json!({"enabled": false})).await, StatusCode::OK);
+    assert_eq!(list().await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(patch(json!({"enabled": true})).await, StatusCode::OK);
 
     // Webhook URL rules and secret.
     for bad in [
@@ -1358,7 +1283,7 @@ async fn admin_manages_apps_keys_and_nodes_with_audit(pool: PgPool) {
         "/v1/admin/nodes",
         Some(a),
         &[],
-        Some(json!({"name": "node-2", "access_client_id": "node-2.access"})),
+        Some(json!({"name": "node-2"})),
     )
     .await;
     assert_eq!(n.status, StatusCode::CREATED);
@@ -1368,7 +1293,6 @@ async fn admin_manages_apps_keys_and_nodes_with_audit(pool: PgPool) {
     );
     let claim_body = json!({"job_types": [], "free_slots": 0, "wait_secs": 0});
     let nc = |tok: &str| Creds {
-        jwt: t::service_jwt(t::AUD_AGENT, "node-2.access"),
         bearer: Some(tok.to_owned()),
     };
     assert_eq!(
@@ -1521,8 +1445,6 @@ async fn admin_manages_apps_keys_and_nodes_with_audit(pool: PgPool) {
     let text = String::from_utf8_lossy(&audit.body).into_owned();
     for action in [
         "app.create",
-        "app.key.create",
-        "app.key.revoke",
         "app.update",
         "app.webhook_secret.rotate",
         "node.create",
@@ -1533,7 +1455,7 @@ async fn admin_manages_apps_keys_and_nodes_with_audit(pool: PgPool) {
         assert!(text.contains(action), "missing audit row {action}");
     }
     assert!(
-        !text.contains(&key) && !text.contains(&s) && !text.contains(&tok),
+        !text.contains(&s) && !text.contains(&tok),
         "no secrets in audit"
     );
     assert!(text.contains(ADMIN_EMAIL));

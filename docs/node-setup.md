@@ -2,16 +2,15 @@
 
 Needs: Ubuntu or Debian with systemd, Docker Engine, outbound HTTPS only. No inbound ports.
 
-1. **Server side (admin).** Make the node and its two credentials:
-   - In Cloudflare Zero Trust, create a service token for the node. Add it to the Access policy of the agent application (the one whose AUD is `HIVER_AUD_AGENT`).
-   - `hiverctl --url https://<server> node create node-2 --access-client-id <client id of that token>`
+1. **Server side (admin).** Make the node and its token:
+   - `hiverctl --url https://<server> node create node-2`
    - The command prints the node token (`hvr_node_...`) once. Save it.
 2. **Build the agent** (on any Linux x86_64 machine with Rust): `cargo build --release -p hiver-agent`. Copy `target/release/hiver-agent` and `deploy/linux/*` to the node.
-3. **Put secrets in two files** (mode 0600): the Access client secret and the node token.
+3. **Put the node token in a file** (mode 0600).
 4. **Install:**
    ```
    sudo deploy/linux/install-agent.sh --server-url https://<server> --binary ./hiver-agent \
-     --client-id <client id> --client-secret-file ./client-secret --node-token-file ./node-token
+     --node-token-file ./node-token
    ```
    Use `--dry-run` first to see every step.
 5. **Check:** `journalctl -u hiver-agent -f`. The node shows up in the dashboard within seconds, with its OS, CPU, RAM and disk.
@@ -39,6 +38,30 @@ A window past midnight is two windows, as above; touching windows count as one r
 **Clock:** the agent uses its own clock. Keep NTP on. A wrong clock only moves when the agent drains; the server's gate still holds.
 
 
-## Dashboard login
+## Server settings and SSO
 
-`HIVER_UI_AUTH=none` (default) serves `/ui` with no login. `HIVER_UI_AUTH=access` requires a Cloudflare Access login and the admin allow-list. With login off, requests that carry `cf-ray`, `cf-connecting-ip` or `cf-access-jwt-assertion` are still refused, so a tunnel pointed at the port does not expose the dashboard. Do not run production with `none`. The landing page at `/` is always public. For a local look: `just dev`, then open `http://127.0.0.1:8099/`.
+In the SSO admin area, add an app:
+
+| Field | Value |
+|---|---|
+| App ID | `hiver` |
+| Redirect URL | `https://<server>/auth/callback` |
+| Sign-out notice URL | `https://<server>/auth/backchannel-logout` |
+| Account-deleted notice URL | `https://<server>/auth/user-deleted` |
+| Roles | `admin` |
+
+Give yourself the `admin` role. Keep the client secret.
+
+| Server variable | Value |
+|---|---|
+| `HIVER_PUBLIC_URL` | `https://<server>` |
+| `HIVER_SSO_CLIENT_SECRET` or `_FILE` | from the SSO |
+| `HIVER_SSO_ISSUER` | default `https://auth.michael-spisak.com` |
+| `HIVER_SSO_CLIENT_ID` | default `hiver` |
+| `HIVER_UI_AUTH` | default `sso`; `none` only for a local look (`just dev`) |
+
+With `none`, requests that carry `cf-ray` or `cf-connecting-ip` are still refused, so a tunnel pointed at the port does not expose the dashboard. The landing page at `/` is always public.
+
+`hiverctl` needs its own SSO app: tick **Service client**, allowed audience `hiver`, allowed scope `hiver:admin`. Then set `HIVERCTL_CLIENT_ID` and `HIVERCTL_CLIENT_SECRET`. That secret is full admin access; create it only if you use `hiverctl`.
+
+Cloudflare: the tunnel points at `http://127.0.0.1:8080`. No Access application is needed.

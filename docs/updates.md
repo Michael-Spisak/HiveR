@@ -35,7 +35,7 @@ Limits: the old key can sign a rotation at any time, so a leaked old key stays d
 
 Steps: `CHECKING → AWAITING_APPROVAL → APPROVED → DRAINING → INSTALLING → REBOOT_REQUIRED → REBOOTING → DONE`. Any step can end in `FAILED`.
 
-- Only an admin (Access login plus the `admin_users` list) can start or approve. Anyone else gets 401, the same answer as for a bad login.
+- Only an admin (SSO `admin` role, or a `hiver:admin` service token) can start or approve. Anyone else is refused.
 - **One machine at a time, fleet-wide.** A second approval while another run is between APPROVED and DONE gets 409. A run waiting for its reboot still holds the slot.
 - Approval is a list of package names. It must be a subset of what the check found. The agent installs only that list (`apt-get install --only-upgrade`).
 - The node is drained first: no new jobs. Install starts only when the server sees no running job on that node, whatever the agent says.

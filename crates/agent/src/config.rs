@@ -3,9 +3,6 @@ use std::{path::PathBuf, time::Duration};
 #[derive(Debug, Clone)]
 pub struct Config {
     pub server_url: String,
-    /// Cloudflare Access service token for this node.
-    pub access_client_id: String,
-    pub access_client_secret: String,
     /// `hvr_node_...`. Revocable on the server.
     pub node_token: String,
     pub work_dir: PathBuf,
@@ -42,8 +39,6 @@ impl Config {
         {
             return Err("HIVER_SERVER_URL must be https (plain http only for loopback)".into());
         }
-        let access_client_id = get("HIVER_ACCESS_CLIENT_ID")?;
-        let access_client_secret = secret("HIVER_ACCESS_CLIENT_SECRET")?;
         let node_token = secret("HIVER_NODE_TOKEN")?;
         let job_types: Vec<String> = get("HIVER_JOB_TYPES")?
             .split(',')
@@ -61,8 +56,6 @@ impl Config {
             .collect();
         Ok(Self {
             server_url,
-            access_client_id,
-            access_client_secret,
             node_token,
             work_dir,
             job_types,

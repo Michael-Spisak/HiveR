@@ -64,7 +64,7 @@
 <h2>Security by design</h2>
 <p class="lead">Built against the OWASP API Security Top 10 (2023). The threat model is in the repository.</p>
 <ul class="plain">
-<li><b>Two credentials per role.</b> Apps, nodes and admins each need a Cloudflare Access identity and a hashed secret (or an allow-listed email). Every failure returns the same 401.</li>
+<li><b>One identity per caller.</b> Apps send short-lived SSO tokens, admins sign in through the SSO, and every node has its own revocable token. A wrong credential always gets the same answer.</li>
 <li><b>Object-level checks.</b> An app sees only its own jobs and blobs. A node can ack only its own commands.</li>
 <li><b>Rate and size limits</b> on every route, strict JSON bodies, no CORS, HSTS, nosniff, CSP on every response.</li>
 <li><b>Dashboard hardening.</b> Origin check plus CSRF token on every change, escaped output, no inline script.</li>

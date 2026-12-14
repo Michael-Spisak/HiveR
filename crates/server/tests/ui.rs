@@ -7,7 +7,7 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
 };
-use hiver_core::keys::{self, KeyKind};
+use hiver_core::keys;
 use hiver_server::{app, testing as t};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -20,41 +20,29 @@ const ADMIN: &str = "admin@example.com";
 struct X {
     pool: PgPool,
     router: Router,
-    admin_jwt: String,
-    app_jwt: String,
-    app_key: String,
-    node_jwt: String,
+    app_token: String,
     node_key: String,
+    cookie: String,
     csrf: String,
 }
 
 async fn setup(pool: PgPool) -> X {
     let state = t::state(pool.clone()).await;
-    let csrf = state.crypto.csrf_token(ADMIN);
-    let ak = keys::generate(KeyKind::App);
-    let app_id: Uuid = sqlx::query_scalar("INSERT INTO apps (name, access_client_id, allowed_job_types) VALUES ('app-a','app-a.access','{echo}') RETURNING id").fetch_one(&pool).await.unwrap();
-    sqlx::query("INSERT INTO app_keys (app_id, prefix, key_hash) VALUES ($1,$2,$3)")
-        .bind(app_id)
-        .bind(&ak.prefix)
-        .bind(&ak.hash)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let nk = keys::generate(KeyKind::Node);
-    sqlx::query("INSERT INTO nodes (name, access_client_id, token_prefix, token_hash) VALUES ('node-1','node-1.access',$1,$2)").bind(&nk.prefix).bind(&nk.hash).execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO admin_users (email) VALUES ($1), ('other@example.com')")
-        .bind(ADMIN)
+    let (cookie, csrf) = t::session(&pool, ADMIN).await;
+    let _: Uuid = sqlx::query_scalar("INSERT INTO apps (name, sso_client_id, allowed_job_types) VALUES ('app-a','app-a.access','{echo}') RETURNING id").fetch_one(&pool).await.unwrap();
+    let nk = keys::generate();
+    sqlx::query("INSERT INTO nodes (name, token_prefix, token_hash) VALUES ('node-1',$1,$2)")
+        .bind(&nk.prefix)
+        .bind(&nk.hash)
         .execute(&pool)
         .await
         .unwrap();
     X {
         pool,
         router: app::router(state),
-        admin_jwt: t::user_jwt(t::AUD_ADMIN, ADMIN),
-        app_jwt: t::service_jwt(t::AUD_API, "app-a.access"),
-        app_key: ak.display,
-        node_jwt: t::service_jwt(t::AUD_AGENT, "node-1.access"),
+        app_token: t::app_token("app-a.access"),
         node_key: nk.display,
+        cookie,
         csrf,
     }
 }
@@ -90,26 +78,25 @@ async fn go(x: &X, m: Method, uri: &str, hdrs: &[(&str, &str)], body: Option<Val
 }
 
 fn admin(x: &X) -> Vec<(&str, &str)> {
-    vec![("cf-access-jwt-assertion", &x.admin_jwt)]
+    vec![("cookie", x.cookie.as_str())]
 }
 
 /// Admin request with correct CSRF headers.
 fn admin_post(x: &X) -> Vec<(&str, &str)> {
     let mut h = admin(x);
-    h.extend([
-        ("host", "hiver.test"),
-        ("origin", "https://hiver.test"),
-        ("x-csrf-token", &x.csrf),
-    ]);
+    h.extend([("origin", t::PUBLIC_URL), ("x-csrf-token", &x.csrf)]);
     h
 }
 
 /// Dead job (via the real API) plus a node that reported metrics.
 async fn seed_dead_job(x: &X, error: &str) -> Uuid {
+    let (bearer, idem) = (
+        format!("Bearer {}", x.app_token),
+        Uuid::new_v4().to_string(),
+    );
     let app = [
-        ("cf-access-jwt-assertion", x.app_jwt.as_str()),
-        ("authorization", &format!("Bearer {}", x.app_key)),
-        ("idempotency-key", &Uuid::new_v4().to_string()),
+        ("authorization", bearer.as_str()),
+        ("idempotency-key", idem.as_str()),
     ];
     let job: Uuid = go(
         x,
@@ -131,10 +118,7 @@ async fn seed_dead_job(x: &X, error: &str) -> Uuid {
         .await
         .unwrap();
     let bearer = format!("Bearer {}", x.node_key);
-    let n = [
-        ("cf-access-jwt-assertion", x.node_jwt.as_str()),
-        ("authorization", bearer.as_str()),
-    ];
+    let n = [("authorization", bearer.as_str())];
     go(x, Method::POST, "/v1/agent/register", &n, Some(json!({"agent_version": "0.1.0", "os": "linux", "arch": "x86_64", "job_types": ["echo"]}))).await;
     let claim = go(
         x,
@@ -178,27 +162,17 @@ const PANELS: [&str; 9] = [
 #[sqlx::test(migrations = "../../migrations")]
 async fn only_admins_reach_the_dashboard(pool: PgPool) {
     let x = setup(pool).await;
-    let bearer_app = format!("Bearer {}", x.app_key);
+    let bearer_app = format!("Bearer {}", x.app_token);
     let bearer_node = format!("Bearer {}", x.node_key);
     let roles: Vec<(&str, Vec<(&str, &str)>)> = vec![
         ("anon", vec![]),
+        ("app", vec![("authorization", &bearer_app)]),
+        ("node", vec![("authorization", &bearer_node)]),
         (
-            "app",
-            vec![
-                ("cf-access-jwt-assertion", &x.app_jwt),
-                ("authorization", &bearer_app),
-            ],
+            "unknown session",
+            vec![("cookie", "__Host-hiver_session=nope")],
         ),
-        (
-            "node",
-            vec![
-                ("cf-access-jwt-assertion", &x.node_jwt),
-                ("authorization", &bearer_node),
-            ],
-        ),
-        ("stranger", vec![]),
     ];
-    let stranger = t::user_jwt(t::AUD_ADMIN, "stranger@example.com");
     let mut paths: Vec<(Method, String)> = vec![
         (Method::GET, "/ui".into()),
         (Method::GET, "/ui/".into()),
@@ -214,15 +188,15 @@ async fn only_admins_reach_the_dashboard(pool: PgPool) {
     paths.push((Method::POST, format!("/ui/dlq/{id}/discard")));
     for (m, p) in &paths {
         for (role, h) in &roles {
-            let mut h = h.clone();
-            if *role == "stranger" {
-                h.push(("cf-access-jwt-assertion", &stranger));
+            let r = go(&x, m.clone(), p, h, None).await;
+            // The page sends a browser to the sign-in instead of showing an error.
+            if p == "/ui" || p == "/ui/" {
+                assert_eq!(r.status, StatusCode::SEE_OTHER, "{m} {p} as {role}");
+                assert_eq!(r.headers["location"], "/auth/login");
+            } else {
+                // App and node tokens are not sessions: POSTs fail on auth before CSRF.
+                assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{m} {p} as {role}");
             }
-            assert_eq!(
-                go(&x, m.clone(), p, &h, None).await.status,
-                StatusCode::UNAUTHORIZED,
-                "{m} {p} as {role}"
-            );
         }
         if p == "/ui/events" {
             continue; // endless stream: covered by event_stream_sends_ticks
@@ -366,20 +340,17 @@ async fn state_changes_need_csrf_token_and_matching_origin(pool: PgPool) {
             .await
             .unwrap()
     };
-    let other = {
-        let st = t::state(x.pool.clone()).await;
-        st.crypto.csrf_token("other@example.com")
-    };
-    let j = &x.admin_jwt;
+    let (_, other) = t::session(&x.pool, "other@example.com").await;
+    let j = x.cookie.as_str();
     let bad: Vec<(&str, Vec<(&str, &str)>)> = vec![
         (
             "no token, no origin",
-            vec![("cf-access-jwt-assertion", j), ("host", "hiver.test")],
+            vec![("cookie", j), ("host", "hiver.test")],
         ),
         (
             "no token",
             vec![
-                ("cf-access-jwt-assertion", j),
+                ("cookie", j),
                 ("host", "hiver.test"),
                 ("origin", "https://hiver.test"),
             ],
@@ -387,7 +358,7 @@ async fn state_changes_need_csrf_token_and_matching_origin(pool: PgPool) {
         (
             "wrong token",
             vec![
-                ("cf-access-jwt-assertion", j),
+                ("cookie", j),
                 ("host", "hiver.test"),
                 ("origin", "https://hiver.test"),
                 ("x-csrf-token", "deadbeef"),
@@ -396,7 +367,7 @@ async fn state_changes_need_csrf_token_and_matching_origin(pool: PgPool) {
         (
             "other admin's token",
             vec![
-                ("cf-access-jwt-assertion", j),
+                ("cookie", j),
                 ("host", "hiver.test"),
                 ("origin", "https://hiver.test"),
                 ("x-csrf-token", &other),
@@ -405,7 +376,7 @@ async fn state_changes_need_csrf_token_and_matching_origin(pool: PgPool) {
         (
             "no origin",
             vec![
-                ("cf-access-jwt-assertion", j),
+                ("cookie", j),
                 ("host", "hiver.test"),
                 ("x-csrf-token", &x.csrf),
             ],
@@ -413,7 +384,7 @@ async fn state_changes_need_csrf_token_and_matching_origin(pool: PgPool) {
         (
             "foreign origin",
             vec![
-                ("cf-access-jwt-assertion", j),
+                ("cookie", j),
                 ("host", "hiver.test"),
                 ("origin", "https://evil.example"),
                 ("x-csrf-token", &x.csrf),
@@ -422,7 +393,7 @@ async fn state_changes_need_csrf_token_and_matching_origin(pool: PgPool) {
         (
             "null origin",
             vec![
-                ("cf-access-jwt-assertion", j),
+                ("cookie", j),
                 ("host", "hiver.test"),
                 ("origin", "null"),
                 ("x-csrf-token", &x.csrf),
@@ -431,7 +402,7 @@ async fn state_changes_need_csrf_token_and_matching_origin(pool: PgPool) {
         (
             "lookalike origin",
             vec![
-                ("cf-access-jwt-assertion", j),
+                ("cookie", j),
                 ("host", "hiver.test"),
                 ("origin", "https://hiver.test.evil.example"),
                 ("x-csrf-token", &x.csrf),
@@ -448,7 +419,7 @@ async fn state_changes_need_csrf_token_and_matching_origin(pool: PgPool) {
         &x,
         Method::POST,
         &format!("/ui/dlq/{job}/discard"),
-        &[("cf-access-jwt-assertion", j), ("host", "hiver.test")],
+        &[("cookie", j), ("host", "hiver.test")],
         None,
     )
     .await;
@@ -477,7 +448,7 @@ async fn event_stream_sends_ticks(pool: PgPool) {
         .oneshot(
             Request::builder()
                 .uri("/ui/events")
-                .header("cf-access-jwt-assertion", &x.admin_jwt)
+                .header("cookie", &x.cookie)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -528,11 +499,9 @@ async fn dashboard_login_can_be_switched_off_but_cloudflare_traffic_is_still_ref
     let x = X {
         pool,
         router: app::router(state),
-        admin_jwt: String::new(),
-        app_jwt: t::service_jwt(t::AUD_API, "app-a.access"),
-        app_key: String::new(),
-        node_jwt: String::new(),
+        app_token: String::new(),
         node_key: String::new(),
+        cookie: String::new(),
         csrf: csrf.clone(),
     };
     // No login needed.
@@ -544,7 +513,7 @@ async fn dashboard_login_can_be_switched_off_but_cloudflare_traffic_is_still_ref
         );
     }
     // A request that came through Cloudflare is not served: a tunnel must not expose this.
-    for h in ["cf-ray", "cf-connecting-ip", "cf-access-jwt-assertion"] {
+    for h in ["cf-ray", "cf-connecting-ip"] {
         assert_eq!(
             go(&x, Method::GET, "/ui/panel/nodes", &[(h, "x")], None)
                 .await

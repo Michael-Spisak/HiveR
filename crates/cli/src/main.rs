@@ -1,7 +1,7 @@
 //! hiverctl: admin CLI over `/v1/admin`.
 //!
-//! Auth: Cloudflare Access user token. Set `HIVERCTL_ACCESS_TOKEN`, or log in with
-//! `cloudflared access login <url>` and this tool reads the token with `cloudflared access token`.
+//! Auth: an SSO service client with scope `hiver:admin`. Set `HIVERCTL_CLIENT_ID` and
+//! `HIVERCTL_CLIENT_SECRET` (`HIVER_SSO_ISSUER` if not the default), or a ready `HIVERCTL_TOKEN`.
 //! Secrets (API keys, node tokens, webhook secrets) are printed once. Store them at once.
 
 use clap::{Parser, Subcommand};
@@ -48,7 +48,7 @@ enum AppCmd {
     Create {
         name: String,
         #[arg(long)]
-        access_client_id: String,
+        sso_client_id: String,
         #[arg(long = "job-type")]
         job_types: Vec<String>,
     },
@@ -68,13 +68,6 @@ enum AppCmd {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
-    NewKey {
-        id: String,
-    },
-    RevokeKey {
-        id: String,
-        key_id: String,
-    },
     /// Make a new webhook signing secret. Shown once.
     NewWebhookSecret {
         id: String,
@@ -86,8 +79,6 @@ enum NodeCmd {
     List,
     Create {
         name: String,
-        #[arg(long)]
-        access_client_id: String,
     },
     RotateToken {
         id: String,
@@ -408,8 +399,7 @@ async fn upload(
             reqwest::Url::parse_with_params(&format!("{}/v1/admin/releases", base(cli)?), q)
                 .map_err(|e| e.to_string())?,
         )
-        .header("cf-access-token", token)
-        .header("cookie", format!("CF_Authorization={token}"))
+        .bearer_auth(token)
         .body(bytes)
         .send()
         .await
@@ -424,10 +414,46 @@ async fn upload(
 }
 
 async fn token() -> Result<String, String> {
-    if let Ok(t) = std::env::var("HIVERCTL_ACCESS_TOKEN") {
+    if let Ok(t) = std::env::var("HIVERCTL_TOKEN") {
         return Ok(t);
     }
-    Err("set HIVERCTL_ACCESS_TOKEN (get it with: cloudflared access token -app=<url>)".into())
+    let (Ok(id), Ok(secret)) = (
+        std::env::var("HIVERCTL_CLIENT_ID"),
+        std::env::var("HIVERCTL_CLIENT_SECRET"),
+    ) else {
+        return Err(
+            "set HIVERCTL_CLIENT_ID and HIVERCTL_CLIENT_SECRET (SSO service client)".into(),
+        );
+    };
+    let issuer = std::env::var("HIVER_SSO_ISSUER")
+        .unwrap_or_else(|_| "https://auth.michael-spisak.com".into());
+    if !issuer.starts_with("https://") {
+        return Err("HIVER_SSO_ISSUER must be https".into());
+    }
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = http
+        .post(format!("{}/oidc/token", issuer.trim_end_matches('/')))
+        .basic_auth(id, Some(secret))
+        .form(&[
+            ("grant_type", "client_credentials"),
+            ("audience", "hiver"),
+            ("scope", "hiver:admin"),
+        ])
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    let status = resp.status();
+    let body: Value = resp.json().await.map_err(|e| e.without_url().to_string())?;
+    body["access_token"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            let why = body["error"].as_str().unwrap_or("no token");
+            format!("SSO answered {status}: {why}")
+        })
 }
 
 async fn call(
@@ -443,8 +469,7 @@ async fn call(
         .map_err(|e| e.to_string())?;
     let mut req = http
         .request(m, format!("{}/v1/admin{path}", base(cli)?))
-        .header("cf-access-token", token)
-        .header("cookie", format!("CF_Authorization={token}"));
+        .bearer_auth(token);
     if let Some(b) = body {
         req = req.json(&b);
     }
@@ -482,14 +507,14 @@ async fn main() {
             Cmd::App(AppCmd::List) => (Method::GET, "/apps".into(), None),
             Cmd::App(AppCmd::Create {
                 name,
-                access_client_id,
+                sso_client_id,
                 job_types,
             }) => (
                 Method::POST,
                 "/apps".into(),
                 Some(json!(CreateApp {
                     name: name.clone(),
-                    access_client_id: access_client_id.clone(),
+                    sso_client_id: sso_client_id.clone(),
                     allowed_job_types: job_types.clone()
                 })),
             ),
@@ -514,24 +539,14 @@ async fn main() {
                 format!("/apps/{id}"),
                 Some(json!(PatchApp { ai_enabled: Some(state == "on"), ..PatchApp::default() })),
             ),
-            Cmd::App(AppCmd::NewKey { id }) => (Method::POST, format!("/apps/{id}/keys"), None),
-            Cmd::App(AppCmd::RevokeKey { id, key_id }) => {
-                (Method::DELETE, format!("/apps/{id}/keys/{key_id}"), None)
-            }
             Cmd::App(AppCmd::NewWebhookSecret { id }) => {
                 (Method::POST, format!("/apps/{id}/webhook-secret"), None)
             }
             Cmd::Node(NodeCmd::List) => (Method::GET, "/nodes".into(), None),
-            Cmd::Node(NodeCmd::Create {
-                name,
-                access_client_id,
-            }) => (
+            Cmd::Node(NodeCmd::Create { name }) => (
                 Method::POST,
                 "/nodes".into(),
-                Some(json!(CreateNode {
-                    name: name.clone(),
-                    access_client_id: access_client_id.clone()
-                })),
+                Some(json!(CreateNode { name: name.clone() })),
             ),
             Cmd::Node(NodeCmd::RotateToken { id }) => {
                 (Method::POST, format!("/nodes/{id}/token"), None)

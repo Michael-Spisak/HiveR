@@ -10,7 +10,7 @@
 <script src="/ui/static/live.js" defer></script>
 </head>
 <body hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'>
-<header><h1>HiveR</h1><span class="who">{{ email }}</span><span id="live" class="dot" title="live updates">&#9679;</span></header>
+<header><h1>HiveR</h1><span class="who">{{ email }}</span><span id="live" class="dot" title="live updates">&#9679;</span>{% if signed_in %}<button type="button" hx-post="/auth/logout" hx-swap="none">Sign out</button>{% endif %}</header>
 <main>
 <section id="health" hx-get="/ui/panel/health" hx-trigger="load, tick from:body"></section>
 <section id="totals" hx-get="/ui/panel/totals" hx-trigger="load, tick from:body"></section>

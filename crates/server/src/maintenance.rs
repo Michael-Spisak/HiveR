@@ -69,6 +69,9 @@ pub async fn purge(pool: &PgPool, blobs: &BlobStore) -> Result<Purged, sqlx::Err
     .execute(pool)
     .await?
     .rows_affected();
+    sqlx::query("DELETE FROM admin_sessions WHERE expires_at < now()")
+        .execute(pool)
+        .await?;
     out.outbox = sqlx::query(
         "DELETE FROM webhook_outbox WHERE state = 'sent' AND sent_at < now() - interval '7 days'",
     )
